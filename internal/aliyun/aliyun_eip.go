@@ -40,9 +40,9 @@ func (a aliyun) eip(ctx context.Context, cred *OpsCredential, region, id string)
 	return rows[0], nil
 }
 
-// aliWait keeps the connector's 60 second budget and one second interval.
+// aliWait reserves time for the other requests in the invocation.
 func aliWait(ctx context.Context, probe func(context.Context) (bool, error)) error {
-	attempt, cancel := context.WithTimeout(ctx, 60*time.Second)
+	attempt, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 	for attempt.Err() == nil {
 		done, err := probe(attempt)

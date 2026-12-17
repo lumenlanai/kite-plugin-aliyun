@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"regexp"
+	"time"
 
 	"github.com/lumenlanai/kite/pluginsdk/server"
 )
@@ -15,7 +16,11 @@ import (
 //go:embed tools.json
 var toolsJSON []byte
 
-const reconcileTool = "reconcile"
+const (
+	reconcileTool         = "reconcile"
+	defaultToolTimeoutSec = 30
+	responseMargin        = 2 * time.Second
+)
 
 var reconcileIdentifier = regexp.MustCompile(`^[a-zA-Z0-9-]{1,64}$`)
 
@@ -26,7 +31,21 @@ type toolDefinition struct {
 	Reconcilable bool            `json:"reconcilable"`
 }
 
-func New(name, version string, requester Requester) (*server.Server, error) {
+func New(manifestJSON []byte, requester Requester) (*server.Server, error) {
+	var manifest struct {
+		Name       string `json:"name"`
+		Version    string `json:"version"`
+		Extensions struct {
+			Kite struct {
+				Tools map[string]struct {
+					TimeoutSec int `json:"timeoutSec"`
+				} `json:"tools"`
+			} `json:"com.lumenlan.kite"`
+		} `json:"extensions"`
+	}
+	if err := json.Unmarshal(manifestJSON, &manifest); err != nil {
+		return nil, err
+	}
 	var config struct {
 		entry
 		Tools []toolDefinition `json:"tools"`
@@ -34,23 +53,32 @@ func New(name, version string, requester Requester) (*server.Server, error) {
 	if err := json.Unmarshal(toolsJSON, &config); err != nil {
 		return nil, err
 	}
-	if requester == nil {
-		client := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error {
-			return http.ErrUseLastResponse
-		}}
-		requester = client.Do
-	}
-	connector := aliyun{transport{do: requester, entry: config.entry}}
 	tools := make([]server.Tool, 0, len(config.Tools))
 	reconcilable := make(map[string]bool)
 	for _, tool := range config.Tools {
+		timeoutSec := manifest.Extensions.Kite.Tools[tool.Name].TimeoutSec
+		if timeoutSec == 0 {
+			timeoutSec = defaultToolTimeoutSec
+		}
+		timeout := time.Duration(timeoutSec)*time.Second - responseMargin
+		do := requester
+		if do == nil {
+			client := &http.Client{
+				Timeout: timeout,
+				CheckRedirect: func(*http.Request, []*http.Request) error {
+					return http.ErrUseLastResponse
+				},
+			}
+			do = client.Do
+		}
+		connector := aliyun{transport{do: do, entry: config.entry}}
 		if tool.Reconcilable {
 			reconcilable[tool.Name] = true
 		}
 		tools = append(tools, server.Tool{
 			Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema,
 			Call: func(ctx context.Context, call server.Call) (server.Result, error) {
-				result, err := connector.invoke(ctx, call, reconcilable)
+				result, err := connector.invoke(ctx, call, reconcilable, timeout)
 				if err != nil {
 					return server.Result{}, failureCode(err)
 				}
@@ -58,7 +86,7 @@ func New(name, version string, requester Requester) (*server.Server, error) {
 			},
 		})
 	}
-	return server.New(name, version, tools)
+	return server.New(manifest.Name, manifest.Version, tools)
 }
 
 type invocationPreview struct {
@@ -69,7 +97,9 @@ type invocationPreview struct {
 	DeleteGroups []string        `json:"deleteGroups"`
 }
 
-func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[string]bool) (json.RawMessage, error) {
+func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[string]bool, timeout time.Duration) (json.RawMessage, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 	var callID string
 	if raw := call.Meta[server.MetaCallID]; len(raw) > 0 && json.Unmarshal(raw, &callID) != nil {
 		return nil, ErrInput

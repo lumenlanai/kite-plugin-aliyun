@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
@@ -18,6 +19,16 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	var runCount, dryCount, groupReads, groupDeletes, stoppedReads int
 	var run url.Values
 	releaseActions := []string{}
+	var mutationStarted time.Time
+	var checkBindWait bool
+	assertMutationBudget := func(req *http.Request) {
+		t.Helper()
+		deadline, ok := req.Context().Deadline()
+		const budget = 43 * time.Second
+		if !ok || deadline.Before(mutationStarted.Add(budget)) || deadline.After(time.Now().Add(budget)) {
+			t.Errorf("expected a %s call budget for %s, got deadline %v", budget, req.PostForm.Get("Action"), deadline)
+		}
+	}
 	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
 		response := func(body string) (*http.Response, error) {
 			return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -125,6 +136,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"Code":"DryRunOperation","Message":"Request validation has been passed with DryRun flag set."}`))}, nil
 			}
 			runCount++
+			assertMutationBudget(req)
 			run = args
 			return response(`{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
 		case "DescribeInstances":
@@ -163,6 +175,12 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			groupDeletes++
 			return response(`{"RequestId":"group-fixture"}`)
 		case "DescribeEipAddresses":
+			if checkBindWait {
+				checkBindWait = false
+				if deadline, ok := req.Context().Deadline(); !ok || deadline.After(time.Now().Add(25*time.Second)) {
+					t.Errorf("expected an EIP poll deadline within 25 seconds, got %v", deadline)
+				}
+			}
 			if !acquired {
 				return response(`{"TotalCount":0,"EipAddresses":{"EipAddress":[]}}`)
 			}
@@ -184,6 +202,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 		case "AssociateEipAddress":
 			attached = args.Get("AllocationId") == "eip-fixture" && args.Get("InstanceId") == "i-fixture"
 			bound = attached
+			checkBindWait = true
 			return response(`{"RequestId":"fixture"}`)
 		case "DescribeDisks":
 			return response(`{"Disks":{"Disk":[{"DiskId":"d-fixture","DiskName":"system","Type":"system","Size":40,"Category":"cloud_essd_entry","DiskChargeType":"PostPaid","DeleteWithInstance":true}]}}`)
@@ -201,6 +220,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			releaseActions = append(releaseActions, "release IP")
 			return response(`{"RequestId":"fixture"}`)
 		case "DeleteInstances":
+			assertMutationBudget(req)
 			released = true
 			releaseActions = append(releaseActions, "release ECS")
 			return response(`{"RequestId":"fixture"}`)
@@ -229,6 +249,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	changed := `{"region":"cn-hangzhou","instanceType":"changed","bandwidthMbps":1,"quoteId":"fixture-quote"}`
 	price = "0.024"
 	confirmed := requireResult(t, quote(changed, approvedID, frozen))
+	mutationStarted = time.Now()
 	receipt := requireResult(t, callTool(t, plugin, "create_server", changed, approvedID, confirmed, nil))
 	if groupReads != 1 || dryCount != 1 || runCount != 1 || !acquired || !attached {
 		t.Fatalf("group/dry/real counts %d/%d/%d, acquired %v, attached %v", groupReads, dryCount, runCount, acquired, attached)
@@ -303,6 +324,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 		t.Fatal("security group deleted before the instance was released")
 	}
 
+	mutationStarted = time.Now()
 	requireResult(t, callTool(t, plugin, "release_server", release, "oc_release", releasePreview, nil))
 	if !slices.Equal(releaseActions, []string{"unbind", "release IP", "release ECS"}) {
 		t.Fatalf("unexpected release sequence: %v", releaseActions)
@@ -333,6 +355,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 
 	const generic = `{"region":"cn-hangzhou","zone":"cn-hangzhou-h","instanceType":"ecs.e-c1m1.large","image":"ubuntu-fixture","name":"generic","diskGiB":40,"bandwidthMbps":5,"ingress":"ssh-relay","sshCidrs":["203.0.113.10/32"]}`
 	genericPreview := requireResult(t, quote(generic, "oc_generic", nil))
+	mutationStarted = time.Now()
 	requireResult(t, callTool(t, plugin, "create_server", generic, "oc_generic", genericPreview, nil))
 	if runCount != 2 || dryCount != 1 {
 		t.Fatalf("generic create real/dry counts = %d/%d, want 2/1", runCount, dryCount)

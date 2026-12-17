@@ -81,6 +81,7 @@
         },
         "create_server": {
           "server": "aliyun",
+          "timeoutSec": 45,
           "risk": "cost",
           "label": {
             "zh": "创建服务器",
@@ -128,6 +129,7 @@
         },
         "release_server": {
           "server": "aliyun",
+          "timeoutSec": 45,
           "risk": "delete",
           "label": {
             "zh": "释放服务器",
