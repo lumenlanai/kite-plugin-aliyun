@@ -15,7 +15,7 @@ import (
 func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	price := "0.021258"
 	var acquired, attached, released, bound, detached, failAllocation, missingBilling bool
-	var runCount, dryCount, groupReads int
+	var runCount, dryCount, groupReads, groupDeletes int
 	var run url.Values
 	releaseActions := []string{}
 	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
@@ -91,6 +91,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(`{"VSwitchId":"vsw-website"}`)
 		case "DescribeSecurityGroups":
+			if args.Get("SecurityGroupId") == "sg-website" && groupDeletes == 0 {
+				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-call","TagValue":"oc_within_band"}]}}]}}`)
+			}
 			return response(`{"SecurityGroups":{"SecurityGroup":[]}}`)
 		case "CreateSecurityGroup":
 			if args.Get("VpcId") != "vpc-website" || args.Get("SecurityGroupName") != "kite-servers-cf-https" || args.Get("Tag.3.Key") != "kite-call" {
@@ -130,6 +133,22 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 				eip = `{"AllocationId":"eip-fixture","IpAddress":"203.0.113.5"}`
 			}
 			return response(fmt.Sprintf(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-fixture","InstanceName":"fixture","Status":"Running","InstanceType":"ecs.e-c1m2.large","ImageId":"ubuntu-fixture","ZoneId":"us-west-1b","InstanceChargeType":"PostPaid","SpotStrategy":"SpotAsPriceGo","SpotDuration":0,"SpotInterruptionBehavior":"Stop","InternetMaxBandwidthOut":0,"EipAddress":%s,"SecurityGroupIds":{"SecurityGroupId":["sg-website"]}}]}}`, eip))
+		case "StartInstance":
+			if args.Get("InstanceId") != "i-fixture" || args.Get("RegionId") != "us-west-1" {
+				return nil, fmt.Errorf("start did not use the frozen quote target")
+			}
+			return response(`{"RequestId":"start-fixture"}`)
+		case "DescribeNetworkInterfaces":
+			if args.Get("SecurityGroupId") != "sg-website" {
+				return nil, fmt.Errorf("unexpected security group for interface lookup")
+			}
+			return response(`{"NetworkInterfaceSets":{"NetworkInterfaceSet":[]}}`)
+		case "DeleteSecurityGroup":
+			if !released || args.Get("SecurityGroupId") != "sg-website" {
+				return nil, fmt.Errorf("unexpected security group deletion")
+			}
+			groupDeletes++
+			return response(`{"RequestId":"group-fixture"}`)
 		case "DescribeEipAddresses":
 			if !acquired {
 				return response(`{"TotalCount":0,"EipAddresses":{"EipAddress":[]}}`)
@@ -194,7 +213,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	const approvedID = "oc_within_band"
 	price = "0.021258"
 	frozen = requireResult(t, quote(args, approvedID, nil))
-	changed := `{"region":"cn-hangzhou","instanceType":"changed","bandwidthMbps":1}`
+	changed := `{"region":"cn-hangzhou","instanceType":"changed","bandwidthMbps":1,"quoteId":"fixture-quote"}`
 	price = "0.024"
 	confirmed := requireResult(t, quote(changed, approvedID, frozen))
 	receipt := requireResult(t, callTool(t, plugin, "create_server", changed, approvedID, confirmed, nil))
@@ -218,20 +237,58 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	const target = `{"region":"us-west-1","instanceId":"i-fixture"}`
 	start := requireResult(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil))
 	contains(t, start, "0.0240")
+	const otherTarget = `{"region":"cn-hangzhou","instanceId":"i-other"}`
+	startConfirmed := requireResult(t, callTool(t, plugin, "preview_start_server", otherTarget, "oc_start", start, nil))
+	startReceipt := requireResult(t, callTool(t, plugin, "start_server", otherTarget, "oc_start", startConfirmed, nil))
+	contains(t, startReceipt, `"RequestId":"start-fixture"`)
+	contains(t, startReceipt, `"computePerHour":0.024`)
 	missingBilling = true
 	requireCode(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil), "server_billing_unknown")
 	missingBilling = false
 
+	const attach = `{"region":"us-west-1","instanceId":"i-fixture","eipId":"eip-fixture"}`
+	attachPreview := requireResult(t, callTool(t, plugin, "preview_associate_eip", attach, "oc_attach", nil, nil))
+	escaped := json.RawMessage(strings.Replace(string(attachPreview), `"eip-fixture"`, `"\u0065ip-fixture"`, 1))
+	attachReceipt := requireResult(t, callTool(t, plugin, "associate_eip", attach, "oc_attach", escaped, nil))
+	contains(t, attachReceipt, `"eipId":"eip-fixture"`)
+	staleAttach := json.RawMessage(strings.Replace(string(attachPreview), `"eip-fixture"`, `"eip-other"`, 1))
+	requireCode(t, callTool(t, plugin, "associate_eip", attach, "oc_attach", staleAttach, nil), "ops_preview_stale")
+
 	const release = `{"region":"us-west-1","instanceId":"i-fixture","deleteDisks":true,"releaseEip":true}`
 	releasePreview := requireResult(t, callTool(t, plugin, "preview_release_server", release, "oc_release", nil, nil))
+	contains(t, releasePreview, `"deleteGroups":["sg-website"]`)
+	cleanup := map[string]any{"callId": "oc_release", "tool": "release_server", "status": "succeeded", "preview": releasePreview}
+	missingTarget := requireResult(t, callTool(t, plugin, "reconcile", target, "oc_release", start, cleanup))
+	contains(t, missingTarget, `"status":"unknown"`)
+
+	// Supply a target in the existing preview shape to exercise cleanup.
+	var cleanupPreview map[string]json.RawMessage
+	if err := json.Unmarshal(releasePreview, &cleanupPreview); err != nil {
+		t.Fatal(err)
+	}
+	cleanupPreview["reconcile"] = json.RawMessage(target)
+	cleanup["preview"] = cleanupPreview
+	stillPresent := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, cleanup))
+	contains(t, stillPresent, `"status":"unknown"`)
+	if groupDeletes != 0 {
+		t.Fatal("security group deleted before the instance was released")
+	}
+
 	requireResult(t, callTool(t, plugin, "release_server", release, "oc_release", releasePreview, nil))
 	if !slices.Equal(releaseActions, []string{"unbind", "release IP", "release ECS"}) {
 		t.Fatalf("unexpected release sequence: %v", releaseActions)
 	}
+	cleaned := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, cleanup))
+	contains(t, cleaned, `"status":"succeeded"`)
+	alreadyCleaned := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, cleanup))
+	contains(t, alreadyCleaned, `"status":"succeeded"`)
+	if groupDeletes != 1 {
+		t.Fatalf("security group deletions = %d, want 1", groupDeletes)
+	}
 
 	// The real reconciliation entry must refuse to treat an ECS without its quoted EIP as settled.
 	released, failAllocation = false, true
-	reconcile := map[string]any{"callId": approvedID, "tool": "create_server", "preview": confirmed}
+	reconcile := map[string]any{"callId": approvedID, "tool": "create_server", "status": "unknown", "preview": confirmed}
 	reply := callTool(t, plugin, "reconcile", "", approvedID, nil, reconcile)
 	// A failed readback does not settle the original operation.
 	if !reply.IsError {
@@ -239,6 +296,8 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	} else {
 		requireCode(t, reply, "ops_upstream_rejected")
 	}
+	settled := map[string]any{"callId": approvedID, "tool": "create_server", "status": "succeeded"}
+	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", approvedID, nil, settled)), `"status":"succeeded"`)
 
 	const generic = `{"region":"cn-hangzhou","zone":"cn-hangzhou-h","instanceType":"ecs.e-c1m1.large","image":"ubuntu-fixture","name":"generic","diskGiB":40,"bandwidthMbps":5,"ingress":"ssh-relay","sshCidrs":["203.0.113.10/32"]}`
 	genericPreview := requireResult(t, quote(generic, "oc_generic", nil))

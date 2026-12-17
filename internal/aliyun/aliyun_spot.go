@@ -393,6 +393,9 @@ func aliQuoteLines(quote OpsServerQuote, start bool) []LocalText {
 func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliArgs, start bool) (json.RawMessage, error) {
 	frozen := aliyunQuoteFrom(ctx)
 	spec := in.spec()
+	if start {
+		spec.InstanceID = in.InstanceID
+	}
 	if frozen != nil && !start {
 		spec = frozen.Spec
 	}

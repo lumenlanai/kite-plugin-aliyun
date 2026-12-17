@@ -94,19 +94,35 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 
 	preview := call.Meta[server.MetaPreview]
 	if call.Name == reconcileTool {
+		raw := call.Meta[server.MetaReconcile]
+		if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
+			return json.Marshal(Outcome{Status: "unknown"})
+		}
 		var original struct {
 			CallID  string          `json:"callId"`
 			Tool    string          `json:"tool"`
+			Status  string          `json:"status"`
 			Preview json.RawMessage `json:"preview"`
 		}
-		if json.Unmarshal(call.Meta[server.MetaReconcile], &original) != nil || original.CallID == "" ||
-			!reconcilable[original.Tool] || callID != "" && callID != original.CallID {
+		if json.Unmarshal(raw, &original) != nil || original.CallID == "" ||
+			!reconcilable[original.Tool] || callID != "" && callID != original.CallID ||
+			original.Status != "unknown" && original.Status != "succeeded" {
 			return nil, ErrInput
 		}
-		ctx, _, err := previewContext(ctx, original.Preview)
+		if original.Status == "succeeded" && original.Tool != "release_server" {
+			return json.Marshal(Outcome{Status: "succeeded"})
+		}
+		ctx, frozen, err := previewContext(ctx, original.Preview)
 		if err != nil {
 			return nil, err
 		}
+		target := frozen.Target
+		if !validRegion(target.Region) || original.Tool == "create_server" && frozen.Quote == nil ||
+			original.Tool != "create_server" && original.Tool != "ensure_network" && target.InstanceID == "" {
+			return json.Marshal(Outcome{Status: "unknown"})
+		}
+		// Release reconciliation reads the instance before cleaning up its groups
+		// for both an unknown operation and a previously successful release.
 		outcome, err := c.Reconcile(ctx, &credential, original.Tool, original.CallID)
 		if err != nil {
 			return nil, err
@@ -145,18 +161,20 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		preview.Target.NeedsEIP = quote.Spec.PublicIP == "eip"
 		ctx = WithAliyunQuote(ctx, quote)
 	}
-	if preview.ReleaseEIPID != "" {
-		preview.Target.ReleaseEIPID = preview.ReleaseEIPID
-	}
-	if len(preview.DeleteGroups) != 0 {
-		preview.Target.DeleteGroups = preview.DeleteGroups
-	}
+	preview.Target.ReleaseEIPID = preview.ReleaseEIPID
+	preview.Target.DeleteGroups = preview.DeleteGroups
 	if fields := preview.HashFields; len(fields) > 0 && !bytes.Equal(fields, []byte("null")) {
-		var compact bytes.Buffer
-		if err := json.Compact(&compact, fields); err != nil {
+		var value any
+		decoder := json.NewDecoder(bytes.NewReader(fields))
+		decoder.UseNumber()
+		if err := decoder.Decode(&value); err != nil {
 			return ctx, preview, ErrInput
 		}
-		ctx = WithAliyunEffect(ctx, compact.Bytes())
+		canonical, err := json.Marshal(value)
+		if err != nil {
+			return ctx, preview, ErrInput
+		}
+		ctx = WithAliyunEffect(ctx, canonical)
 	}
 	return WithReconcileTarget(ctx, preview.Target), preview, nil
 }
