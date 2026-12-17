@@ -1,0 +1,532 @@
+{
+  "hosts": [
+    "ecs.*.aliyuncs.com",
+    "business.aliyuncs.com",
+    "vpc.*.aliyuncs.com",
+    "alidns.aliyuncs.com",
+    "api.cloudflare.com"
+  ],
+  "regions": [
+    "cn-hangzhou",
+    "cn-beijing",
+    "cn-shanghai",
+    "cn-shenzhen",
+    "ap-southeast-1",
+    "us-west-1"
+  ],
+  "tools": [
+    {
+      "name": "get_account",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "get_billing",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_resources",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "cursor": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "list_network",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "quote_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceType": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "diskGiB": {
+            "type": "integer"
+          },
+          "bandwidthMbps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "zone": {
+            "type": "string"
+          },
+          "spot": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "string",
+                "enum": [
+                  "SpotAsPriceGo",
+                  "SpotWithPriceLimit"
+                ]
+              },
+              "priceLimit": {
+                "type": "number"
+              },
+              "durationHours": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ]
+              },
+              "interruption": {
+                "type": "string",
+                "enum": [
+                  "Stop",
+                  "Terminate"
+                ]
+              }
+            },
+            "required": [
+              "strategy",
+              "durationHours",
+              "interruption"
+            ],
+            "additionalProperties": false
+          },
+          "systemDiskCategory": {
+            "type": "string"
+          },
+          "publicIp": {
+            "type": "string",
+            "enum": [
+              "none",
+              "ephemeral",
+              "eip"
+            ]
+          },
+          "ingress": {
+            "type": "string",
+            "enum": [
+              "ssh-relay",
+              "cloudflare-https"
+            ]
+          },
+          "tags": {
+            "type": "object",
+            "maxProperties": 5,
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "metadataTokens": {
+            "type": "string",
+            "enum": [
+              "required"
+            ]
+          }
+        },
+        "required": [
+          "region",
+          "instanceType",
+          "diskGiB"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "ensure_network",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceType": {
+            "type": "string"
+          },
+          "zone": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region",
+          "instanceType"
+        ],
+        "additionalProperties": false
+      },
+      "reconcilable": true
+    },
+    {
+      "name": "create_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceType": {
+            "type": "string"
+          },
+          "image": {
+            "type": "string"
+          },
+          "diskGiB": {
+            "type": "integer"
+          },
+          "zone": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "bandwidthMbps": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 100
+          },
+          "spot": {
+            "type": "object",
+            "properties": {
+              "strategy": {
+                "type": "string",
+                "enum": [
+                  "SpotAsPriceGo",
+                  "SpotWithPriceLimit"
+                ]
+              },
+              "priceLimit": {
+                "type": "number"
+              },
+              "durationHours": {
+                "type": "integer",
+                "enum": [
+                  0,
+                  1
+                ]
+              },
+              "interruption": {
+                "type": "string",
+                "enum": [
+                  "Stop",
+                  "Terminate"
+                ]
+              }
+            },
+            "required": [
+              "strategy",
+              "durationHours",
+              "interruption"
+            ],
+            "additionalProperties": false
+          },
+          "systemDiskCategory": {
+            "type": "string"
+          },
+          "publicIp": {
+            "type": "string",
+            "enum": [
+              "none",
+              "ephemeral",
+              "eip"
+            ]
+          },
+          "ingress": {
+            "type": "string",
+            "enum": [
+              "ssh-relay",
+              "cloudflare-https"
+            ]
+          },
+          "tags": {
+            "type": "object",
+            "maxProperties": 5,
+            "additionalProperties": {
+              "type": "string"
+            }
+          },
+          "metadataTokens": {
+            "type": "string",
+            "enum": [
+              "required"
+            ]
+          }
+        },
+        "required": [
+          "region",
+          "instanceType",
+          "image",
+          "diskGiB"
+        ],
+        "additionalProperties": false
+      },
+      "reconcilable": true
+    },
+    {
+      "name": "stop_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      },
+      "reconcilable": true
+    },
+    {
+      "name": "preview_start_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "start_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instanceId"
+        ],
+        "additionalProperties": false
+      },
+      "reconcilable": true
+    },
+    {
+      "name": "preview_release_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "deleteDisks": {
+            "type": "boolean"
+          },
+          "releaseEip": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "region",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "release_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          },
+          "deleteDisks": {
+            "type": "boolean"
+          },
+          "releaseEip": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "region",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      },
+      "reconcilable": true
+    },
+    {
+      "name": "list_dns_records",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "domain": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "domain"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "check_ingress_profile",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "realIpCidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "IPv4 ranges read from the running nginx configuration or the repository snapshot."
+          }
+        },
+        "required": [
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_sync_ingress_profile",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "sync_ingress_profile",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "preview_associate_eip",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "eipId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "eipId",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "associate_eip",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "instanceId": {
+            "type": "string"
+          },
+          "region": {
+            "type": "string"
+          },
+          "eipId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "eipId",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "reconcile",
+      "inputSchema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+      }
+    }
+  ]
+}
