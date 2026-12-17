@@ -176,13 +176,7 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		ctx = WithAliyunQuote(ctx, quote)
 	}
 	if fields := preview.HashFields; len(fields) > 0 && !bytes.Equal(fields, []byte("null")) {
-		var value any
-		decoder := json.NewDecoder(bytes.NewReader(fields))
-		decoder.UseNumber()
-		if err := decoder.Decode(&value); err != nil {
-			return ctx, preview, ErrInput
-		}
-		canonical, err := json.Marshal(value)
+		canonical, err := canonicalAliyunEffect(fields)
 		if err != nil {
 			return ctx, preview, ErrInput
 		}

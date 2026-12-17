@@ -62,10 +62,25 @@ func checkAliyunEffect(ctx context.Context, fields []any) error {
 	if err != nil {
 		return err
 	}
+	actual, err = canonicalAliyunEffect(actual)
+	if err != nil {
+		return err
+	}
 	if !bytes.Equal(expected, actual) {
 		return ErrAliyunPreviewStale
 	}
 	return nil
+}
+
+func canonicalAliyunEffect(fields json.RawMessage) (json.RawMessage, error) {
+	// Decode objects as maps so struct field order does not affect comparison.
+	decoder := json.NewDecoder(bytes.NewReader(fields))
+	decoder.UseNumber()
+	var value any
+	if err := decoder.Decode(&value); err != nil {
+		return nil, err
+	}
+	return json.Marshal(value)
 }
 
 func (in aliArgs) enhanced() bool {

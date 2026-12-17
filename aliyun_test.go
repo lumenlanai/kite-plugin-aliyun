@@ -98,7 +98,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-readback","VpcId":"vpc-readback"}]}}`)
 			}
 			if args.Get("SecurityGroupId") == "sg-website" && groupDeletes == 0 {
-				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-call","TagValue":"oc_within_band"}]}}]}}`)
+				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-profile","TagValue":"cloudflare-https"},{"TagKey":"kite-call","TagValue":"oc_within_band"}]}}]}}`)
 			}
 			return response(`{"SecurityGroups":{"SecurityGroup":[]}}`)
 		case "CreateSecurityGroup":
@@ -248,6 +248,12 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	contains(t, receipt, `"computePerHour":0.024`)
 	contains(t, receipt, `"eipId":"eip-fixture"`)
 	const target = `{"region":"us-west-1","instanceId":"i-fixture"}`
+	ingressPreview := requireResult(t, callTool(t, plugin, "preview_sync_ingress_profile", target, "oc_ingress", nil, nil))
+	contains(t, ingressPreview, `"Port":"443/443"`)
+	contains(t, ingressPreview, `"CIDR":"173.245.48.0/20"`)
+	ingress := requireResult(t, callTool(t, plugin, "sync_ingress_profile", target, "oc_ingress", ingressPreview, nil))
+	contains(t, ingress, `"securityGroupMatches":true`)
+
 	start := requireResult(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil))
 	contains(t, start, "0.0240")
 	const otherTarget = `{"region":"cn-hangzhou","instanceId":"i-other"}`
