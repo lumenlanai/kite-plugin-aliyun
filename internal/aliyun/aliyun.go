@@ -160,7 +160,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 
 func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID string) (Outcome, error) {
 	target := reconcileTarget(ctx)
-	if tool != "create_server" && target.InstanceID != "" && validRegion(target.Region) {
+	if tool != "create_server" && target.InstanceID != "" && target.Region != "" {
 		instance, err := a.instance(ctx, cred, cloudArgs{Region: target.Region, InstanceID: target.InstanceID})
 		if tool == "release_server" && errors.Is(err, ErrInstanceMissing) {
 			if err := a.cleanupReleasedGroups(ctx, cred, target); err != nil {
@@ -174,7 +174,7 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 		return Outcome{Status: "unknown"}, err
 	}
 	regions := a.entry.Regions
-	if validRegion(target.Region) {
+	if target.Region != "" {
 		regions = []string{target.Region}
 	}
 	for _, region := range regions {

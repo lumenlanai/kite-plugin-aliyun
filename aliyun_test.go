@@ -15,7 +15,7 @@ import (
 func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	price := "0.021258"
 	var acquired, attached, released, bound, detached, failAllocation, missingBilling bool
-	var runCount, dryCount, groupReads, groupDeletes int
+	var runCount, dryCount, groupReads, groupDeletes, stoppedReads int
 	var run url.Values
 	releaseActions := []string{}
 	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
@@ -84,6 +84,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(`{"VpcId":"vpc-website"}`)
 		case "DescribeVSwitches":
+			if args.Get("VpcId") == "vpc-readback" && args.Get("IsDefault") == "true" && args.Get("RegionId") == "us-west-1" {
+				return response(`{"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-readback","ZoneId":"us-west-1b"}]}}`)
+			}
 			return response(`{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
 		case "CreateVSwitch":
 			if args.Get("VpcId") != "vpc-website" || args.Get("ZoneId") != "us-west-1b" || args.Get("Tag.3.Key") != "kite-call" {
@@ -91,6 +94,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(`{"VSwitchId":"vsw-website"}`)
 		case "DescribeSecurityGroups":
+			if args.Get("Tag.1.Key") == "kite-call" && args.Get("Tag.1.Value") == "oc_network" && args.Get("RegionId") == "us-west-1" {
+				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-readback","VpcId":"vpc-readback"}]}}`)
+			}
 			if args.Get("SecurityGroupId") == "sg-website" && groupDeletes == 0 {
 				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-call","TagValue":"oc_within_band"}]}}]}}`)
 			}
@@ -122,6 +128,13 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			run = args
 			return response(`{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
 		case "DescribeInstances":
+			if args.Get("InstanceIds") == `["i-stopped"]` && args.Get("RegionId") == "us-west-1" {
+				stoppedReads++
+				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-stopped","Status":"Stopped"}]}}`)
+			}
+			if args.Get("Tag.1.Value") == "oc_within_band" && args.Get("RegionId") != "us-west-1" {
+				return nil, fmt.Errorf("creation readback did not use the frozen quote region")
+			}
 			if missingBilling {
 				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-fixture","InstanceType":"ecs.e-c1m2.large","ImageId":"ubuntu-fixture","ZoneId":"us-west-1b","InstanceChargeType":"PostPaid","SpotStrategy":"SpotAsPriceGo","InternetMaxBandwidthOut":0,"SpotDuration":0}]}}`)
 			}
@@ -242,6 +255,22 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	startReceipt := requireResult(t, callTool(t, plugin, "start_server", otherTarget, "oc_start", startConfirmed, nil))
 	contains(t, startReceipt, `"RequestId":"start-fixture"`)
 	contains(t, startReceipt, `"computePerHour":0.024`)
+	stop := map[string]any{
+		"callId": "oc_stop", "tool": "stop_server", "status": "unknown",
+		"arguments": json.RawMessage(`{"region":"us-west-1","instanceId":"i-stopped"}`),
+	}
+	stopped := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_stop", nil, stop))
+	contains(t, stopped, `"status":"succeeded"`)
+	if stoppedReads != 1 {
+		t.Fatalf("stopped instance readbacks = %d, want 1", stoppedReads)
+	}
+	network := map[string]any{
+		"callId": "oc_network", "tool": "ensure_network", "status": "unknown",
+		"arguments": json.RawMessage(`{"region":"us-west-1","instanceType":"ecs.fixture"}`),
+	}
+	networkReceipt := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_network", nil, network))
+	contains(t, networkReceipt, `"status":"succeeded"`)
+	contains(t, networkReceipt, `"SubnetID":"vsw-readback"`)
 	missingBilling = true
 	requireCode(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil), "server_billing_unknown")
 	missingBilling = false
@@ -261,13 +290,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	missingTarget := requireResult(t, callTool(t, plugin, "reconcile", target, "oc_release", start, cleanup))
 	contains(t, missingTarget, `"status":"unknown"`)
 
-	// Supply a target in the existing preview shape to exercise cleanup.
-	var cleanupPreview map[string]json.RawMessage
-	if err := json.Unmarshal(releasePreview, &cleanupPreview); err != nil {
-		t.Fatal(err)
-	}
-	cleanupPreview["reconcile"] = json.RawMessage(target)
-	cleanup["preview"] = cleanupPreview
+	cleanup["arguments"] = json.RawMessage(release)
 	stillPresent := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, cleanup))
 	contains(t, stillPresent, `"status":"unknown"`)
 	if groupDeletes != 0 {
@@ -288,7 +311,10 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 
 	// The real reconciliation entry must refuse to treat an ECS without its quoted EIP as settled.
 	released, failAllocation = false, true
-	reconcile := map[string]any{"callId": approvedID, "tool": "create_server", "status": "unknown", "preview": confirmed}
+	reconcile := map[string]any{
+		"callId": approvedID, "tool": "create_server", "status": "unknown",
+		"arguments": json.RawMessage(changed), "preview": confirmed,
+	}
 	reply := callTool(t, plugin, "reconcile", "", approvedID, nil, reconcile)
 	// A failed readback does not settle the original operation.
 	if !reply.IsError {

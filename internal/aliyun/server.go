@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"regexp"
 
 	"github.com/lumenlanai/kite/pluginsdk/server"
 )
@@ -15,6 +16,8 @@ import (
 var toolsJSON []byte
 
 const reconcileTool = "reconcile"
+
+var reconcileIdentifier = regexp.MustCompile(`^[a-zA-Z0-9-]{1,64}$`)
 
 type toolDefinition struct {
 	Name         string          `json:"name"`
@@ -60,7 +63,6 @@ func New(name, version string, requester Requester) (*server.Server, error) {
 
 type invocationPreview struct {
 	LegacySpec   *cloudQuoteSpec `json:"spec"`
-	Target       ReconcileTarget `json:"reconcile"`
 	Quote        *OpsServerQuote `json:"serverQuote"`
 	HashFields   json.RawMessage `json:"hashFields"`
 	ReleaseEIPID string          `json:"releaseEipId"`
@@ -99,10 +101,11 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 			return json.Marshal(Outcome{Status: "unknown"})
 		}
 		var original struct {
-			CallID  string          `json:"callId"`
-			Tool    string          `json:"tool"`
-			Status  string          `json:"status"`
-			Preview json.RawMessage `json:"preview"`
+			CallID    string          `json:"callId"`
+			Tool      string          `json:"tool"`
+			Status    string          `json:"status"`
+			Arguments json.RawMessage `json:"arguments"`
+			Preview   json.RawMessage `json:"preview"`
 		}
 		if json.Unmarshal(raw, &original) != nil || original.CallID == "" ||
 			!reconcilable[original.Tool] || callID != "" && callID != original.CallID ||
@@ -116,14 +119,28 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 		if err != nil {
 			return nil, err
 		}
-		target := frozen.Target
-		if !validRegion(target.Region) || original.Tool == "create_server" && frozen.Quote == nil ||
-			original.Tool != "create_server" && original.Tool != "ensure_network" && target.InstanceID == "" {
+		var args struct{ Region, InstanceID string }
+		_ = json.Unmarshal(original.Arguments, &args)
+		target := ReconcileTarget{Region: args.Region, InstanceID: args.InstanceID}
+		switch original.Tool {
+		case "create_server":
+			if quote := frozen.Quote; quote != nil {
+				target.Region = quote.Spec.Region
+				target.NeedsEIP = quote.Spec.PublicIP == "eip"
+			}
+		case "ensure_network":
+			target.InstanceID = ""
+		case "release_server":
+			target.DeleteGroups = frozen.DeleteGroups
+			target.ReleaseEIPID = frozen.ReleaseEIPID
+		}
+		if !reconcileIdentifier.MatchString(target.Region) ||
+			original.Tool != "create_server" && original.Tool != "ensure_network" && !reconcileIdentifier.MatchString(target.InstanceID) {
 			return json.Marshal(Outcome{Status: "unknown"})
 		}
 		// Release reconciliation reads the instance before cleaning up its groups
 		// for both an unknown operation and a previously successful release.
-		outcome, err := c.Reconcile(ctx, &credential, original.Tool, original.CallID)
+		outcome, err := c.Reconcile(WithReconcileTarget(ctx, target), &credential, original.Tool, original.CallID)
 		if err != nil {
 			return nil, err
 		}
@@ -156,13 +173,8 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		return ctx, preview, ErrInput
 	}
 	if quote := preview.Quote; quote != nil {
-		preview.Target.Region = quote.Spec.Region
-		preview.Target.InstanceID = quote.Spec.InstanceID
-		preview.Target.NeedsEIP = quote.Spec.PublicIP == "eip"
 		ctx = WithAliyunQuote(ctx, quote)
 	}
-	preview.Target.ReleaseEIPID = preview.ReleaseEIPID
-	preview.Target.DeleteGroups = preview.DeleteGroups
 	if fields := preview.HashFields; len(fields) > 0 && !bytes.Equal(fields, []byte("null")) {
 		var value any
 		decoder := json.NewDecoder(bytes.NewReader(fields))
@@ -176,7 +188,7 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		}
 		ctx = WithAliyunEffect(ctx, canonical)
 	}
-	return WithReconcileTarget(ctx, preview.Target), preview, nil
+	return WithReconcileTarget(ctx, ReconcileTarget{ReleaseEIPID: preview.ReleaseEIPID}), preview, nil
 }
 
 type operationCode string
