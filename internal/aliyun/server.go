@@ -251,6 +251,11 @@ func failureCode(err error) operationCode {
 		if upstream.Status == http.StatusForbidden || upstream.Status == http.StatusUnauthorized {
 			return "ops_permission_denied"
 		}
+		if upstream.Status >= 500 {
+			return "ops_outcome_unknown"
+		}
+	case errors.Is(err, errUncertainOutcome), errors.Is(err, context.DeadlineExceeded), errors.Is(err, context.Canceled):
+		return "ops_outcome_unknown"
 	}
 	return "ops_upstream_rejected"
 }

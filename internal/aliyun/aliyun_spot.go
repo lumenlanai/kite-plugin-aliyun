@@ -141,10 +141,13 @@ func (a aliyun) cloudflareRanges(ctx context.Context) (*OpsCloudflareRanges, err
 	}
 	resp, err := a.do(req)
 	if err != nil {
-		return nil, err
+		return nil, errUncertainOutcome
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return nil, errUncertainOutcome
+		}
 		return nil, &UpstreamError{Status: resp.StatusCode}
 	}
 	var envelope struct {
@@ -154,7 +157,11 @@ func (a aliyun) cloudflareRanges(ctx context.Context) (*OpsCloudflareRanges, err
 			ETag string   `json:"etag"`
 		}
 	}
-	if json.NewDecoder(io.LimitReader(resp.Body, responseLimit)).Decode(&envelope) != nil || !envelope.Success {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
+	if err != nil || len(body) > responseLimit || json.Unmarshal(body, &envelope) != nil {
+		return nil, errUncertainOutcome
+	}
+	if !envelope.Success {
 		return nil, errBadReply
 	}
 	cidrs, err := aliCIDRs(envelope.Result.IPv4, true)

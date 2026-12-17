@@ -237,7 +237,7 @@ func (a aliyun) rpc(ctx context.Context, cred *OpsCredential, product, region, a
 		return err
 	}
 	if dest != nil && json.Unmarshal(raw, dest) != nil {
-		return errBadReply
+		return errUncertainOutcome
 	}
 	return nil
 }
@@ -285,7 +285,10 @@ func (a aliyun) rpcRaw(ctx context.Context, cred *OpsCredential, product, region
 		Success       *bool
 	}
 	if json.Unmarshal(raw, &envelope) != nil {
-		return nil, errBadReply
+		if status < 200 || status >= 300 {
+			return nil, &UpstreamError{Status: status}
+		}
+		return nil, errUncertainOutcome
 	}
 	if status < 200 || status >= 300 || envelope.Success != nil && !*envelope.Success {
 		return nil, &UpstreamError{Status: status, VendorCode: envelope.Code, Reason: envelope.Message}
@@ -786,7 +789,7 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 		return nil, err
 	}
 	if len(response.InstanceIdSets.InstanceIdSet) != 1 {
-		return nil, errBadReply
+		return nil, errUncertainOutcome
 	}
 	id := response.InstanceIdSets.InstanceIdSet[0]
 	if quote == nil {
@@ -831,7 +834,7 @@ func aliPartialCreate(err error) error {
 func appendAliReceipt(raw json.RawMessage, field string, value any) (json.RawMessage, error) {
 	var receipt map[string]json.RawMessage
 	if json.Unmarshal(raw, &receipt) != nil || receipt == nil {
-		return nil, errBadReply
+		return nil, errUncertainOutcome
 	}
 	body, err := json.Marshal(value)
 	if err != nil {

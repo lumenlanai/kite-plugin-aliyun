@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 )
 
@@ -348,7 +349,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	if !reply.IsError {
 		contains(t, requireResult(t, reply), `"status":"unknown"`)
 	} else {
-		requireCode(t, reply, "ops_upstream_rejected")
+		requireCode(t, reply, "ops_outcome_unknown")
 	}
 	settled := map[string]any{"callId": approvedID, "tool": "create_server", "status": "succeeded"}
 	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", approvedID, nil, settled)), `"status":"succeeded"`)
@@ -412,4 +413,37 @@ func TestAliyunAccountAndDNS(t *testing.T) {
 	dns := requireResult(t, callTool(t, plugin, "list_dns_records", `{"domain":"example.test"}`, "", nil, nil))
 	contains(t, dns, `"RecordId":"fixture-record"`)
 	requireCode(t, callTool(t, plugin, "list_dns_records", "{}", "", nil, nil), "mcp_input_invalid")
+
+	for _, tc := range []struct {
+		name, body, code string
+		status           int
+	}{
+		{"503", `{"Code":"InternalError"}`, "ops_outcome_unknown", http.StatusServiceUnavailable},
+		{"truncated JSON", `{"RequestId":`, "ops_outcome_unknown", http.StatusOK},
+		{"incomplete body", "", "ops_outcome_unknown", http.StatusOK},
+		{"oversized body", strings.Repeat(" ", 1<<20) + "{}", "ops_outcome_unknown", http.StatusOK},
+		{"connection interrupted", "", "ops_outcome_unknown", 0},
+		{"mapped 4xx", `{"Code":"QuotaExceeded"}`, "server_quota_exceeded", http.StatusBadRequest},
+		{"mapped 503", `{"Code":"QuotaExceeded"}`, "server_quota_exceeded", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plugin, err := newPlugin(func(req *http.Request) (*http.Response, error) {
+				if req.ParseForm() != nil || req.PostForm.Get("Action") != "StopInstance" {
+					t.Fatal("expected a stop request")
+				}
+				if tc.status == 0 {
+					return nil, &url.Error{Op: "Post", Err: io.ErrUnexpectedEOF}
+				}
+				var body io.Reader = strings.NewReader(tc.body)
+				if tc.name == "incomplete body" {
+					body = iotest.ErrReader(io.ErrUnexpectedEOF)
+				}
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(body)}, nil
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			requireCode(t, callTool(t, plugin, "stop_server", `{"instanceId":"i-fixture","region":"us-west-1"}`, "oc_stop", nil, nil), tc.code)
+		})
+	}
 }

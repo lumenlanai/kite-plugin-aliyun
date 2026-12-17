@@ -10,7 +10,6 @@ import (
 	"math/big"
 	"net/http"
 	"net/netip"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,8 +37,8 @@ func redactJSON(data []byte, credential *OpsCredential) ([]byte, error) {
 	decoder := json.NewDecoder(bytes.NewReader(data))
 	decoder.UseNumber()
 	var value any
-	if err := decoder.Decode(&value); err != nil {
-		return nil, errBadReply
+	if decoder.Decode(&value) != nil || decoder.Decode(&struct{}{}) != io.EOF {
+		return nil, errUncertainOutcome
 	}
 	var fields [][]byte
 	credential.Visit(func(field []byte) { fields = append(fields, field) })
@@ -64,9 +63,10 @@ func (e *UpstreamError) Error() string {
 }
 
 var (
-	errBadReply    = errors.New("invalid ops upstream response")
-	ErrInput       = errors.New("mcp_input_invalid")
-	ErrUnknownTool = errors.New("mcp_tool_unknown")
+	errUncertainOutcome = errors.New("could not confirm ops upstream outcome")
+	errBadReply         = errors.New("invalid ops upstream response")
+	ErrInput            = errors.New("mcp_input_invalid")
+	ErrUnknownTool      = errors.New("mcp_tool_unknown")
 )
 
 const responseLimit = 1 << 20
@@ -102,29 +102,28 @@ func (tr transport) request(req *http.Request, credential *OpsCredential) (int, 
 	}
 	resp, err := tr.do(req)
 	if err != nil {
-		// A transport error can contain a full address or the original request.
-		if uerr, ok := err.(*url.Error); ok {
-			return 0, nil, errors.Unwrap(uerr)
-		}
-		return 0, nil, err
+		// Transport errors may include details from the original request.
+		return 0, nil, errUncertainOutcome
 	}
 	defer resp.Body.Close()
+	status := resp.StatusCode
+	success := status >= 200 && status < 300
 	body, err := io.ReadAll(io.LimitReader(resp.Body, responseLimit+1))
-	if err != nil {
-		return 0, nil, err
-	}
 	defer clear(body)
-	if len(body) > responseLimit {
-		return 0, nil, errBadReply
+	if err != nil || len(body) > responseLimit {
+		if !success {
+			return status, []byte("{}"), nil
+		}
+		return status, nil, errUncertainOutcome
 	}
-	if len(bytes.TrimSpace(body)) == 0 || resp.StatusCode == http.StatusNoContent {
-		return resp.StatusCode, []byte("{}"), nil
+	if status == http.StatusNoContent || status == http.StatusResetContent {
+		return status, []byte("{}"), nil
 	}
 	clean, err := redactJSON(body, credential)
-	if err != nil && (resp.StatusCode < 200 || resp.StatusCode >= 300) {
-		return resp.StatusCode, []byte("{}"), nil
+	if err != nil && !success {
+		return status, []byte("{}"), nil
 	}
-	return resp.StatusCode, clean, err
+	return status, clean, err
 }
 
 func decodeArgs(raw json.RawMessage, dest any) error {
