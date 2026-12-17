@@ -59,6 +59,7 @@ func New(name, version string, requester Requester) (*server.Server, error) {
 }
 
 type invocationPreview struct {
+	LegacySpec   *cloudQuoteSpec `json:"spec"`
 	Target       ReconcileTarget `json:"reconcile"`
 	Quote        *OpsServerQuote `json:"serverQuote"`
 	HashFields   json.RawMessage `json:"hashFields"`
@@ -125,7 +126,7 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 			Region     string `json:"region"`
 		}{spec.InstanceID, spec.Region})
 	}
-	if call.Name == "create_server" && len(preview) == 0 {
+	if call.Name == "create_server" && frozen.Quote == nil && frozen.LegacySpec == nil {
 		return nil, ErrAliyunPreviewStale
 	}
 	return c.Call(ctx, &credential, call.Name, args, callID)

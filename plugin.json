@@ -41,7 +41,8 @@
             "zh": "查看费用",
             "en": "Get billing"
           },
-          "role": "billing"
+        "role": "billing",
+        "topUpUrl": "https://usercenter2.aliyun.com/finance/fund-management/recharge"
         },
         "list_resources": {
           "server": "aliyun",

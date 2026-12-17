@@ -186,6 +186,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	contains(t, frozen, "0.0213")
 	price = "0.032"
 	requireCode(t, quote(args, "oc_stale", frozen), "ops_preview_stale")
+	requireCode(t, callTool(t, plugin, "create_server", args, "oc_missing_preview", json.RawMessage(`{}`), nil), "ops_preview_stale")
 	if runCount != 0 {
 		t.Fatal("instances created before quote confirmation")
 	}
