@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "aliyun",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Servers, storage, billing",
   "author": {
     "name": "Lumenlan"
@@ -10,7 +10,7 @@
   "repository": "https://github.com/lumenlanai/kite-plugin-aliyun",
   "extensions": {
     "com.lumenlan.kite": {
-      "protocol": "1.0",
+      "protocol": "1.1",
       "toolPrefix": "aliyun",
       "displayName": {
         "zh": "阿里云",
@@ -92,6 +92,16 @@
           "role": "create_server"
         },
         "stop_server": {
+          "resourceAction": {
+            "action": "stop",
+            "kinds": [
+              "server"
+            ],
+            "arguments": {
+              "instanceId": "$id",
+              "region": "$region"
+            }
+          },
           "server": "aliyun",
           "risk": "write",
           "label": {
@@ -109,6 +119,16 @@
           }
         },
         "start_server": {
+          "resourceAction": {
+            "action": "start",
+            "kinds": [
+              "server"
+            ],
+            "arguments": {
+              "instanceId": "$id",
+              "region": "$region"
+            }
+          },
           "server": "aliyun",
           "risk": "cost",
           "label": {
@@ -128,6 +148,16 @@
           "role": "release_preview"
         },
         "release_server": {
+          "resourceAction": {
+            "action": "release",
+            "kinds": [
+              "server"
+            ],
+            "arguments": {
+              "instanceId": "$id",
+              "region": "$region"
+            }
+          },
           "server": "aliyun",
           "timeoutSec": 45,
           "risk": "delete",

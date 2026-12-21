@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"reflect"
 	"testing"
 
 	"github.com/lumenlanai/kite/pluginsdk/contract"
+	"github.com/lumenlanai/kite/pluginsdk/manifest"
 )
 
 func TestContract(t *testing.T) {
@@ -63,5 +65,55 @@ func TestContract(t *testing.T) {
 		if !reflect.DeepEqual(got[name], schema) {
 			t.Errorf("%s schema = %#v, want %#v", name, got[name], schema)
 		}
+	}
+}
+
+func TestResourceActionManifest(t *testing.T) {
+	pluginJSON, err := os.ReadFile("plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mcpJSON, err := os.ReadFile("mcp.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := manifest.Parse(pluginJSON, mcpJSON)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.Protocol != "1.1" {
+		t.Fatalf("plugin protocol = %q, want 1.1", m.Protocol)
+	}
+	want := map[string]*manifest.ResourceAction{
+		"start_server": {Action: "start", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{
+			"instanceId": json.RawMessage(`"$id"`),
+			"region":     json.RawMessage(`"$region"`),
+		}},
+		"stop_server": {Action: "stop", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{
+			"instanceId": json.RawMessage(`"$id"`),
+			"region":     json.RawMessage(`"$region"`),
+		}},
+		"release_server": {Action: "release", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{
+			"instanceId": json.RawMessage(`"$id"`),
+			"region":     json.RawMessage(`"$region"`),
+		}},
+	}
+	got := make(map[string]*manifest.ResourceAction)
+	for name, tool := range m.Tools {
+		if tool.ResourceAction != nil {
+			got[name] = tool.ResourceAction
+		}
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("unexpected resource actions: %+v", got)
+	}
+
+	const badTool = "stop_server"
+	tool := m.Tools[badTool]
+	tool.ResourceAction.Action = "delete"
+	m.Tools[badTool] = tool
+	var invalid *manifest.InputError
+	if err := m.Validate(); !errors.As(err, &invalid) || invalid.Field != "tools."+badTool+".resourceAction" {
+		t.Fatalf("invalid action risk returned %v", err)
 	}
 }
