@@ -8,17 +8,24 @@ including creating, starting, stopping and releasing instances, attaching an
 elastic IP, and updating the website ingress profile. Kite handles approvals
 for these operations.
 
-## Credentials
+## Connect an Alibaba Cloud account
 
-Use a dedicated RAM account with an AccessKey ID and AccessKey Secret.
-Grant only the permissions needed for the tools you will use. The catalog
-lists `AliyunBSSReadOnlyAccess` for billing, `AliyunECSFullAccess` for
-ECS and `AliyunVPCFullAccess` for networking. DNS reads require permission
-for `alidns:DescribeDomainRecords`. If you use the website ingress profile,
-the plugin also reads Cloudflare's public IP ranges anonymously.
+In Kite, install the plugin and enter the AccessKey ID and AccessKey Secret of a
+dedicated RAM user, not of your main account. "View the guide" on that page has
+a script for Alibaba Cloud Shell and the same steps by hand. Grant all of these
+system policies at once:
 
-Bind the credentials in Kite. The host supplies the two fields to the stdio
-process for each call through MCP metadata.
+| Policy | Used for |
+| --- | --- |
+| `AliyunECSFullAccess` | Instances, disks, security groups and quotes |
+| `AliyunVPCFullAccess` | Networks |
+| `AliyunEIPFullAccess` | Elastic IP addresses |
+| `AliyunBSSReadOnlyAccess` | Balance, bills and prices |
+| `AliyunDNSReadOnlyAccess` | DNS records |
+
+Alibaba Cloud requests are signed with the key, so Kite hands it to the plugin
+for each call. If you use the website ingress profile, the plugin also reads
+Cloudflare's public IP ranges anonymously.
 
 ## Build and package
 
