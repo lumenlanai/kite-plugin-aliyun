@@ -14,6 +14,7 @@ import (
 type toolReply struct {
 	IsError bool            `json:"isError"`
 	Content json.RawMessage `json:"structuredContent"`
+	Raw     []byte          `json:"-"` // the whole reply, error text included
 }
 
 func (r toolReply) Code() string {
@@ -57,6 +58,7 @@ func callTool(t *testing.T, plugin *server.Server, tool, args, callID string, pr
 	if err := json.Unmarshal(raw, &response); err != nil || response.Error != nil || response.Result.Content == nil {
 		t.Fatalf("invalid MCP response for %s: %s", tool, raw)
 	}
+	response.Result.Raw = raw
 	return response.Result
 }
 

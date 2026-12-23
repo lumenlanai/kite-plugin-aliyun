@@ -3,8 +3,12 @@ package main
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/lumenlanai/kite/pluginsdk/contract"
@@ -21,7 +25,7 @@ func TestContract(t *testing.T) {
 			if err := json.Unmarshal(raw, &reply); err != nil {
 				t.Fatal(err)
 			}
-			if !reply.IsError || reply.Code() != "ops_permission_denied" {
+			if !reply.IsError || reply.Code() != "mcp_input_invalid" {
 				t.Fatalf("expected credentials error, got %s", raw)
 			}
 		},
@@ -81,8 +85,8 @@ func TestResourceActionManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Protocol != "1.1" {
-		t.Fatalf("plugin protocol = %q, want 1.1", m.Protocol)
+	if m.Protocol != "1.2" {
+		t.Fatalf("plugin protocol = %q, want 1.2", m.Protocol)
 	}
 	want := map[string]*manifest.ResourceAction{
 		"start_server": {Action: "start", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{
@@ -115,5 +119,37 @@ func TestResourceActionManifest(t *testing.T) {
 	var invalid *manifest.InputError
 	if err := m.Validate(); !errors.As(err, &invalid) || invalid.Field != "tools."+badTool+".resourceAction" {
 		t.Fatalf("invalid action risk returned %v", err)
+	}
+}
+
+// The fake service refuses the call and echoes the key back. The plugin tells a
+// refused key from a missing permission and repeats neither half of the key.
+func TestContractCredentialErrors(t *testing.T) {
+	for _, tc := range []struct {
+		vendor string
+		status int
+		want   string
+	}{
+		{"InvalidAccessKeyId.NotFound", 404, "credential_rejected"},
+		{"InvalidAccessKeyId.Inactive", 400, "credential_rejected"},
+		{"SignatureDoesNotMatch", 400, "credential_rejected"},
+		{"NoPermission", 403, "ops_permission_denied"},
+		{"InvalidAccessKeyId.AccessPolicyDenied", 403, "ops_permission_denied"},
+		{"InvalidTimeStamp.Expired", 400, "ops_upstream_rejected"},
+		{"Unlisted", 401, "ops_upstream_rejected"},
+	} {
+		t.Run(tc.vendor, func(t *testing.T) {
+			plugin := newFixturePlugin(t, func(*http.Request) (*http.Response, error) {
+				body := fmt.Sprintf(`{"Code":%q,"Message":"fixture-id fake"}`, tc.vendor)
+				return &http.Response{StatusCode: tc.status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			reply := callTool(t, plugin, "get_account", "", "oc_account", nil, nil)
+			requireCode(t, reply, tc.want)
+			for _, secret := range []string{"fixture-id", "fake"} {
+				if strings.Contains(string(reply.Raw), secret) {
+					t.Fatalf("reply repeats the key: %s", reply.Raw)
+				}
+			}
+		})
 	}
 }

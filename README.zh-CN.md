@@ -6,16 +6,22 @@
 ECS 与 VPC 操作，包括创建、启动、停止和释放实例，绑定弹性公网 IP，以及更新
 网站入站配置。需要确认的操作由云鸢发起确认。
 
-## 凭据和权限
+## 连接阿里云账号
 
-使用专用 RAM 子账号的 AccessKey ID 和 AccessKey Secret。按使用的工具授予
-所需权限。目录推荐的策略包括账单读取 `AliyunBSSReadOnlyAccess`、实例管理
-`AliyunECSFullAccess` 和网络管理 `AliyunVPCFullAccess`。查看解析记录需授予
-`alidns:DescribeDomainRecords` 权限。网站入站配置还会匿名读取 Cloudflare
-公开的 IP 网段。
+在云鸢里安装插件，填专用 RAM 子账号的 AccessKey ID 和 AccessKey Secret，
+不要用主账号的。页面上的「查看教程」里有一段在阿里云 Cloud Shell 里运行的
+脚本，也有手动步骤。下面这些系统策略一次加全：
 
-在云鸢中接入凭据。云鸢每次调用时通过 MCP 元数据把两个字段交给本机
-stdio 进程。
+| 系统策略 | 用途 |
+| --- | --- |
+| `AliyunECSFullAccess` | 实例、磁盘、安全组和报价 |
+| `AliyunVPCFullAccess` | 专有网络 |
+| `AliyunEIPFullAccess` | 弹性公网 IP |
+| `AliyunBSSReadOnlyAccess` | 余额、账单和价格 |
+| `AliyunDNSReadOnlyAccess` | 解析记录 |
+
+阿里云的请求要用密钥签名，所以云鸢每次调用时把密钥交给插件。网站入站配置
+还会匿名读取 Cloudflare 公开的 IP 网段。
 
 ## 构建与打包
 

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "aliyun",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Servers, storage, billing",
   "author": {
     "name": "Lumenlan"
@@ -10,7 +10,7 @@
   "repository": "https://github.com/lumenlanai/kite-plugin-aliyun",
   "extensions": {
     "com.lumenlan.kite": {
-      "protocol": "1.1",
+      "protocol": "1.2",
       "toolPrefix": "aliyun",
       "displayName": {
         "zh": "阿里云",
@@ -234,36 +234,141 @@
         }
       },
       "reconcileTool": "reconcile",
-      "credentials": {
-        "type": "access_key",
-        "fields": [
-          {
-            "key": "access_key_id",
-            "label": {
-              "zh": "AccessKey ID",
-              "en": "AccessKey ID"
-            },
-            "secret": false,
-            "vaultField": "access_key_id"
-          },
-          {
-            "key": "access_key_secret",
-            "label": {
-              "zh": "AccessKey Secret",
-              "en": "AccessKey Secret"
-            },
-            "secret": true,
-            "vaultField": "secret"
+      "connect": {
+        "site": {
+          "id": "aliyun",
+          "name": {
+            "zh": "阿里云",
+            "en": "Alibaba Cloud"
           }
-        ],
-        "help": {
-          "zh": "使用单独的运维子账号，按要用的功能授权。",
-          "en": "Use a dedicated RAM account with permissions for the operations you need."
         },
-        "policyHint": [
-          "AliyunECSFullAccess",
-          "AliyunVPCFullAccess",
-          "AliyunBSSReadOnlyAccess"
+        "methods": [
+          {
+            "id": "access_key",
+            "type": "secret",
+            "label": {
+              "zh": "访问密钥",
+              "en": "AccessKey"
+            },
+            "help": {
+              "zh": "填子账号的访问密钥，不要用主账号的。",
+              "en": "Enter a RAM user’s key, not your main account’s."
+            },
+            "guide": {
+              "ways": [
+                {
+                  "title": {
+                    "zh": "用脚本（推荐）",
+                    "en": "Use a script (recommended)"
+                  },
+                  "steps": [
+                    {
+                      "text": {
+                        "zh": "用主账号，或能管理子账号的账号，打开阿里云的网页命令行。免费，不用装东西。",
+                        "en": "Open Alibaba Cloud’s web terminal with your main account, or one that can manage RAM users. It’s free and there’s nothing to install."
+                      },
+                      "link": {
+                        "label": {
+                          "zh": "打开 Cloud Shell",
+                          "en": "Open Cloud Shell"
+                        },
+                        "url": "https://shell.aliyun.com"
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "复制这段脚本，粘进去，按回车。它只建一个新的子账号，加上插件要用的 5 项权限，再建一份密钥，不动你已有的子账号。",
+                        "en": "Copy this script, paste it in and press Enter. It creates one new RAM user, adds the 5 permissions the plugin needs, then creates a key. Your existing RAM users aren’t touched."
+                      },
+                      "code": {
+                        "zh": "(\nU=kite-ops  # 子账号的名字\nTAG=made-for-kite\nstop() { echo \"停在：$1。原因见上面一行。处理好后把整段再运行一次，做过的不会重做。\"; exit 1; }\n\n# 1. 建一个子账号，不开控制台登录\nif INFO=$(aliyun ram GetUser --UserName \"$U\" 2>/dev/null); then\n  [ \"$(echo \"$INFO\" | jq -r .User.Comments)\" = \"$TAG\" ] || { echo \"已经有一个叫 $U 的子账号，不是这段脚本建的，没有动它。把 U= 后面的名字换一个，再运行一次。\"; exit 1; }\nelse\n  aliyun ram CreateUser --UserName \"$U\" --DisplayName Kite --Comments \"$TAG\" >/dev/null || stop \"建子账号\"\nfi\n\n# 2. 加上 5 项权限，已有的跳过\nHAVE=$(aliyun ram ListPoliciesForUser --UserName \"$U\") || stop \"查看权限\"\nfor P in AliyunECSFullAccess AliyunVPCFullAccess AliyunEIPFullAccess AliyunBSSReadOnlyAccess AliyunDNSReadOnlyAccess; do\n  echo \"$HAVE\" | grep -q \"\\\"$P\\\"\" && continue\n  aliyun ram AttachPolicyToUser --PolicyType System --PolicyName \"$P\" --UserName \"$U\" >/dev/null || stop \"加权限 $P\"\ndone\n\n# 3. 还没有密钥时才建一份\nKEYS=$(aliyun ram ListAccessKeys --UserName \"$U\") || stop \"查看密钥\"\nN=$(echo \"$KEYS\" | jq -e '.AccessKeys.AccessKey | arrays | length') && [ -n \"$N\" ] || stop \"查看密钥\"\n[ \"$N\" = 0 ] || { echo \"权限已经齐了。这个子账号已有密钥，没有再建。Secret 只在新建时显示一次，找不到了就去控制台删掉旧的，再运行一次。\"; exit 0; }\nKEY=$(aliyun ram CreateAccessKey --UserName \"$U\") || stop \"建密钥\"\nSHOW=$(echo \"$KEY\" | jq -er '.AccessKey | select((.AccessKeyId // \"\") != \"\" and (.AccessKeySecret // \"\") != \"\") | \"AccessKey ID: \\(.AccessKeyId)\\nAccessKey Secret: \\(.AccessKeySecret)\"') && [ -n \"$SHOW\" ] || stop \"显示密钥\"\necho \"$SHOW\"\necho \"把上面两行填到云鸢，连接成功后再输入 clear 清屏。不要截图外传，也不要贴给智能体。\"\n)",
+                        "en": "(\nU=kite-ops  # name of the RAM user\nTAG=made-for-kite\nstop() { echo \"Stopped at: $1. See the reason above. Fix it and run the whole script again. Finished steps are skipped.\"; exit 1; }\n\n# 1. Create a RAM user without console sign-in\nif INFO=$(aliyun ram GetUser --UserName \"$U\" 2>/dev/null); then\n  [ \"$(echo \"$INFO\" | jq -r .User.Comments)\" = \"$TAG\" ] || { echo \"A RAM user named $U already exists and was not made by this script, so nothing was changed. Change the name after U= and run it again.\"; exit 1; }\nelse\n  aliyun ram CreateUser --UserName \"$U\" --DisplayName Kite --Comments \"$TAG\" >/dev/null || stop \"create the RAM user\"\nfi\n\n# 2. Add the 5 permissions, skipping any it already has\nHAVE=$(aliyun ram ListPoliciesForUser --UserName \"$U\") || stop \"check permissions\"\nfor P in AliyunECSFullAccess AliyunVPCFullAccess AliyunEIPFullAccess AliyunBSSReadOnlyAccess AliyunDNSReadOnlyAccess; do\n  echo \"$HAVE\" | grep -q \"\\\"$P\\\"\" && continue\n  aliyun ram AttachPolicyToUser --PolicyType System --PolicyName \"$P\" --UserName \"$U\" >/dev/null || stop \"add permission $P\"\ndone\n\n# 3. Create a key only if there is none yet\nKEYS=$(aliyun ram ListAccessKeys --UserName \"$U\") || stop \"check keys\"\nN=$(echo \"$KEYS\" | jq -e '.AccessKeys.AccessKey | arrays | length') && [ -n \"$N\" ] || stop \"check keys\"\n[ \"$N\" = 0 ] || { echo \"All permissions are in place. This RAM user already has a key, so no new one was created. The secret is shown only once. If you lost it, delete the old key in the console and run this again.\"; exit 0; }\nKEY=$(aliyun ram CreateAccessKey --UserName \"$U\") || stop \"create the key\"\nSHOW=$(echo \"$KEY\" | jq -er '.AccessKey | select((.AccessKeyId // \"\") != \"\" and (.AccessKeySecret // \"\") != \"\") | \"AccessKey ID: \\(.AccessKeyId)\\nAccessKey Secret: \\(.AccessKeySecret)\"') && [ -n \"$SHOW\" ] || stop \"show the key\"\necho \"$SHOW\"\necho \"Enter the two lines above in Kite. Once it is connected, type clear. Do not share a screenshot of them or paste them to an agent.\"\n)"
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "最后会显示 AccessKey ID 和 AccessKey Secret，把它们填到这个页面。",
+                        "en": "The AccessKey ID and AccessKey Secret appear at the end. Enter them on this page."
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "连接成功后，在命令行输入 clear 清屏。这两行不要截图外传，也不要贴给智能体。",
+                        "en": "Once it’s connected, type clear in the terminal. Don’t share a screenshot of those two lines or paste them to an agent."
+                      }
+                    }
+                  ]
+                },
+                {
+                  "title": {
+                    "zh": "手动",
+                    "en": "By hand"
+                  },
+                  "steps": [
+                    {
+                      "text": {
+                        "zh": "用主账号，或能管理子账号的账号，打开控制台，进「身份管理 → 用户」，点「创建用户」。",
+                        "en": "Open the console with your main account, or one that can manage RAM users. Go to Identities → Users and select Create User."
+                      },
+                      "link": {
+                        "label": {
+                          "zh": "打开访问控制",
+                          "en": "Open RAM"
+                        },
+                        "url": "https://ram.console.aliyun.com/"
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "名字填 kite-ops。访问方式只勾「使用永久 AccessKey 访问」和「我确认必须创建 AccessKey」，不要勾「控制台访问」。",
+                        "en": "Name it kite-ops. For access, select only Permanent AccessKey and “I confirm that I must create an AccessKey”. Leave Console Access off."
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "建好后，把 AccessKey ID 和 AccessKey Secret 填到这个页面。Secret 只显示这一次。",
+                        "en": "Enter the AccessKey ID and AccessKey Secret on this page. The secret is shown only once."
+                      }
+                    },
+                    {
+                      "text": {
+                        "zh": "回到用户列表，点这个用户右边的「新增授权」，在系统策略里选上这 5 项，再点「确认新增授权」。",
+                        "en": "Back in the user list, add permissions to this user and select these 5 system policies."
+                      },
+                      "code": {
+                        "zh": "AliyunECSFullAccess\nAliyunVPCFullAccess\nAliyunEIPFullAccess\nAliyunBSSReadOnlyAccess\nAliyunDNSReadOnlyAccess",
+                        "en": "AliyunECSFullAccess\nAliyunVPCFullAccess\nAliyunEIPFullAccess\nAliyunBSSReadOnlyAccess\nAliyunDNSReadOnlyAccess"
+                      }
+                    }
+                  ]
+                }
+              ]
+            },
+            "credentialType": "access_key",
+            "fields": [
+              {
+                "key": "access_key_id",
+                "label": {
+                  "zh": "AccessKey ID",
+                  "en": "AccessKey ID"
+                },
+                "secret": false,
+                "vaultField": "access_key_id"
+              },
+              {
+                "key": "access_key_secret",
+                "label": {
+                  "zh": "AccessKey Secret",
+                  "en": "AccessKey Secret"
+                },
+                "secret": true,
+                "vaultField": "secret"
+              }
+            ],
+            "delivery": {
+              "mode": "handoff"
+            }
+          }
         ]
       }
     }
