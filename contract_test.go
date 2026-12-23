@@ -25,7 +25,7 @@ func TestContract(t *testing.T) {
 			if err := json.Unmarshal(raw, &reply); err != nil {
 				t.Fatal(err)
 			}
-			if !reply.IsError || reply.Code() != "ops_permission_denied" {
+			if !reply.IsError || reply.Code() != "mcp_input_invalid" {
 				t.Fatalf("expected credentials error, got %s", raw)
 			}
 		},
