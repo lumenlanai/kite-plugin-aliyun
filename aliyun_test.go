@@ -315,8 +315,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	releasePreview := requireResult(t, callTool(t, plugin, "preview_release_server", release, "oc_release", nil, nil))
 	contains(t, releasePreview, `"deleteGroups":["sg-website"]`)
 	cleanup := map[string]any{"callId": "oc_release", "tool": "release_server", "status": "succeeded", "preview": releasePreview}
-	missingTarget := requireResult(t, callTool(t, plugin, "reconcile", target, "oc_release", start, cleanup))
-	contains(t, missingTarget, `"status":"unknown"`)
+	requireCode(t, callTool(t, plugin, "reconcile", target, "oc_release", start, cleanup), "mcp_input_invalid")
 
 	cleanup["arguments"] = json.RawMessage(release)
 	stillPresent := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, cleanup))
