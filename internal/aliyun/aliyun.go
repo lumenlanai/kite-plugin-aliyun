@@ -296,9 +296,7 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 		if err != nil {
 			return Outcome{Status: "unknown"}, err
 		}
-		for _, address := range addresses {
-			held.add("ip", address.AllocationId)
-		}
+		_ = addresses
 	}
 	if tool != "create_server" || len(regions) == 0 {
 		return Outcome{Status: "unknown"}, nil
