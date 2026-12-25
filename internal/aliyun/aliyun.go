@@ -285,9 +285,6 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			result, _ := json.Marshal(receipt)
 			return Outcome{Status: "succeeded", Result: result}, nil
 		}
-		for _, instance := range found.Instances.Instance {
-			held.add("server", instance.InstanceID)
-		}
 		// An elastic IP outlives its server and is still billed.
 		addresses, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
 		if err == nil && addresses == nil {
