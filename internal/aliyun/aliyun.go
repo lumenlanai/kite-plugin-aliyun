@@ -16,7 +16,10 @@ import (
 	"time"
 )
 
-type aliyun struct{ transport }
+type aliyun struct {
+	transport
+	state *createState // set for one create_server call
+}
 
 type aliInstance struct {
 	InstanceID, InstanceName, InstanceType, ImageID, RegionID, ZoneID, Status string
@@ -25,6 +28,7 @@ type aliInstance struct {
 	SpotPriceLimit                                                            json.Number
 	SpotDuration, InternetMaxBandwidthOut                                     *int
 	DeletionProtection                                                        bool
+	AutoReleaseTime                                                           string
 	SecurityGroupIds                                                          struct{ SecurityGroupId []string }
 	PublicIpAddress                                                           struct{ IpAddress []string }
 	EipAddress                                                                struct{ AllocationId, IpAddress string }
@@ -104,9 +108,20 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		if in.InstanceID == "" || callID == "" {
 			return nil, ErrInput
 		}
+		// The preview's region is the one the instance was seen in.
+		if region := reconcileTarget(ctx).Region; region != "" {
+			in.Region = region
+		}
 		instance, err := a.instance(ctx, cred, in.cloudArgs)
-		if err != nil {
+		// An empty read does not show the server is gone: the release is still
+		// requested, and only Alibaba Cloud saying it does not exist counts.
+		missing := errors.Is(err, ErrInstanceMissing)
+		if err != nil && !missing {
 			return nil, err
+		}
+		// Without the instance its system disk cannot be set to be kept.
+		if missing && in.DeleteDisks != nil && !*in.DeleteDisks {
+			return nil, errUncertainOutcome
 		}
 		if instance.DeletionProtection || strings.EqualFold(instance.InstanceChargeType, "PrePaid") {
 			return nil, &UpstreamError{Status: http.StatusConflict, VendorCode: "server_release_blocked"}
@@ -115,7 +130,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		if err != nil {
 			return nil, err
 		}
-		if in.DeleteDisks != nil {
+		if in.DeleteDisks != nil && !missing {
 			for _, disk := range disks {
 				if disk.Type == "system" && disk.DeleteWithInstance != *in.DeleteDisks {
 					if err := a.rpc(ctx, cred, "ecs", in.Region, "ModifyDiskAttribute", url.Values{
@@ -126,7 +141,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 				}
 			}
 		}
-		if in.ReleaseEIP != nil && *in.ReleaseEIP {
+		if in.ReleaseEIP != nil && *in.ReleaseEIP && !missing {
 			expected := reconcileTarget(ctx).ReleaseEIPID
 			if expected != instance.EipAddress.AllocationId {
 				return nil, ErrAliyunPreviewStale
@@ -141,7 +156,15 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		params.Set("Force", "true")
 		params.Set("ForceStop", "false")
 		params.Set("ClientToken", callID)
-		return a.rpcRaw(ctx, cred, "ecs", in.Region, "DeleteInstances", params)
+		result, err := a.rpcRaw(ctx, cred, "ecs", in.Region, "DeleteInstances", params)
+		var vendor *UpstreamError
+		if errors.As(err, &vendor) && (vendor.VendorCode == "InvalidInstanceId.NotFound" || vendor.VendorCode == "InvalidInstanceIds.NotFound") {
+			return a.alreadyReleased(ctx, cred, in, callID)
+		}
+		if err == nil && missing {
+			err = a.releaseRequestedEIP(ctx, cred, in, callID)
+		}
+		return result, err
 	case "list_dns_records":
 		if in.Domain == "" {
 			return nil, ErrInput
@@ -163,6 +186,10 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 	if tool != "create_server" && target.InstanceID != "" && target.Region != "" {
 		instance, err := a.instance(ctx, cred, cloudArgs{Region: target.Region, InstanceID: target.InstanceID})
 		if tool == "release_server" && errors.Is(err, ErrInstanceMissing) {
+			gone, err := a.stayedMissing(ctx, cred, cloudArgs{Region: target.Region, InstanceID: target.InstanceID})
+			if !gone {
+				return Outcome{Status: "unknown"}, err
+			}
 			if err := a.cleanupReleasedGroups(ctx, cred, target); err != nil {
 				return Outcome{Status: "unknown"}, err
 			}
@@ -200,31 +227,56 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 		}
 		if len(found.Instances.Instance) == 1 {
 			id := found.Instances.Instance[0].InstanceID
-			if target.NeedsEIP {
-				spec := aliyunQuoteFrom(ctx)
-				if spec == nil || found.Instances.Instance[0].Status != "Running" {
-					return Outcome{Status: "unknown"}, nil
-				}
-				address, err := a.allocateEIP(ctx, cred, spec.Spec, callID)
-				if err != nil {
+			receipt := map[string]any{"instanceId": id, "region": region}
+			var spec OpsServerSpec
+			quote := aliyunQuoteFrom(ctx)
+			if quote != nil {
+				spec = quote.Spec
+			}
+			state := &createState{instanceID: id}
+			state.add("server", id)
+			// An unsettled create with a release time still reports what is known.
+			unsettled := func(err error) (Outcome, error) {
+				if !target.AutoRelease {
 					return Outcome{Status: "unknown"}, err
 				}
+				receipt["created"] = state.created
+				result, _ := json.Marshal(receipt)
+				return Outcome{Status: "unknown", Result: result}, nil
+			}
+			if target.NeedsEIP {
+				if quote == nil || found.Instances.Instance[0].Status != "Running" {
+					// The create may have allocated its address already.
+					held, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
+					for _, address := range held {
+						state.add("ip", address.AllocationId)
+					}
+					return unsettled(err)
+				}
+				address, err := a.allocateEIP(ctx, cred, spec, callID)
+				if err != nil {
+					return unsettled(err)
+				}
+				allocation := address.AllocationId
+				state.add("ip", allocation)
 				if address.InstanceId == "" && address.Status == "Available" {
-					address, err = a.bindEIP(ctx, cred, region, address.AllocationId, id, callID)
+					address, err = a.bindEIP(ctx, cred, region, allocation, id, callID)
 					if err != nil {
-						return Outcome{Status: "unknown"}, err
+						return unsettled(err)
 					}
 				}
 				if address.InstanceId != id || address.Status != "InUse" || address.IpAddress == "" {
-					return Outcome{Status: "unknown"}, nil
+					return unsettled(nil)
 				}
-				receipt := eipReceipt(address)
-				receipt["region"] = region
-				result, _ := json.Marshal(receipt)
-				return Outcome{Status: "succeeded", Result: result}, nil
+				receipt["eipId"], receipt["publicIpAddress"] = address.AllocationId, address.IpAddress
 			}
-
-			result, _ := json.Marshal(cloudCreated{InstanceID: id, Region: region})
+			if target.AutoRelease {
+				if !a.reconcileCreated(ctx, cred, region, callID, spec, state, receipt) {
+					return unsettled(nil)
+				}
+				receipt["created"] = state.created
+			}
+			result, _ := json.Marshal(receipt)
 			return Outcome{Status: "succeeded", Result: result}, nil
 		}
 	}
@@ -447,6 +499,13 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 	}
 	view := OpsResources{Status: "ok", Rows: []OpsResource{}, FetchedAt: time.Now().UTC().Format(time.RFC3339)}
 	params := url.Values{"PageNumber": {strconv.Itoa(page)}, "PageSize": {"50"}}
+	if input.CallID != "" {
+		if input.Kind != "" && input.Kind != "server" {
+			return nil, ErrInput
+		}
+		params.Set("Tag.1.Key", "kite-call")
+		params.Set("Tag.1.Value", input.CallID)
+	}
 	if input.Kind == "" || input.Kind == "server" {
 		var response aliInstances
 		if err := a.rpc(ctx, cred, "ecs", input.Region, "DescribeInstances", params, &response); err != nil {
@@ -454,11 +513,15 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 		}
 		view.Total = response.TotalCount
 		for _, instance := range response.Instances.Instance {
-			managed := slices.ContainsFunc(instance.Tags.Tag, func(tag struct{ TagKey, TagValue string }) bool {
-				return tag.TagKey == "kite-call" && tag.TagValue != ""
-			})
+			var callID string
+			for _, tag := range instance.Tags.Tag {
+				if tag.TagKey == "kite-call" {
+					callID = tag.TagValue
+				}
+			}
 			view.Rows = append(view.Rows, OpsResource{ID: instance.InstanceID, Kind: "server", Name: instance.InstanceName,
-				Region: input.Region, State: strings.ToLower(instance.Status), Detail: instance.InstanceType, KiteManaged: managed,
+				Region: input.Region, State: strings.ToLower(instance.Status), Detail: instance.InstanceType, KiteManaged: callID != "",
+				CallID: callID, ReleaseAt: releaseTime(instance.AutoReleaseTime),
 				PublicAddresses: opsPublicAddresses(instance.PublicIpAddress.IpAddress, instance.EipAddress.IpAddress),
 				Actions:         []string{"start", "stop", "release"}})
 		}
@@ -521,12 +584,13 @@ func (a aliyun) releasePreview(ctx context.Context, cred *OpsCredential, in aliA
 	view := struct {
 		cloudQuote
 		ReleaseEIPID string `json:"releaseEipId,omitempty"`
-	}{cloudQuote: cloudQuote{OpsPreview: OpsPreview{Summary: LocalText{ZH: text("zh", "ops.preview.release_server", nil), EN: text("en", "ops.preview.release_server", nil)}, Lines: []LocalText{}}}}
-	view.Deletes = append(view.Deletes, OpsPreviewItem{Kind: "server", Name: instance.InstanceName})
+		Region       string `json:"region"`
+	}{Region: in.Region, cloudQuote: cloudQuote{OpsPreview: OpsPreview{Summary: LocalText{ZH: text("zh", "ops.preview.release_server", nil), EN: text("en", "ops.preview.release_server", nil)}, Lines: []LocalText{}}}}
+	view.Deletes = append(view.Deletes, OpsPreviewItem{Kind: "server", Name: instance.InstanceName, ID: instance.InstanceID})
 	deletes := []string{instance.InstanceID}
 	var billed, free []string
 	for _, disk := range disks {
-		item := OpsPreviewItem{Kind: "disk", Name: disk.DiskName}
+		item := OpsPreviewItem{Kind: "disk", Name: disk.DiskName, ID: disk.DiskId}
 		if item.Name == "" {
 			item.Name = disk.DiskId
 		}
@@ -548,8 +612,10 @@ func (a aliyun) releasePreview(ctx context.Context, cred *OpsCredential, in aliA
 			return nil, err
 		}
 		for _, snapshot := range snapshots.Snapshots.Snapshot {
-			item := OpsPreviewItem{Kind: "snapshot", Name: snapshot.SnapshotName}
-			if remove && disk.DeleteAutoSnapshot && strings.EqualFold(snapshot.SnapshotType, "auto") {
+			// DescribeSnapshots reports automatic snapshots as "auto" or "timer".
+			auto := strings.EqualFold(snapshot.SnapshotType, "auto") || strings.EqualFold(snapshot.SnapshotType, "timer")
+			item := OpsPreviewItem{Kind: "snapshot", Name: snapshot.SnapshotName, ID: snapshot.SnapshotId, ParentID: disk.DiskId, Auto: auto}
+			if remove && disk.DeleteAutoSnapshot && auto {
 				deletes, view.Deletes = append(deletes, snapshot.SnapshotId), append(view.Deletes, item)
 			} else {
 				billed, view.KeepsBilled = append(billed, snapshot.SnapshotId), append(view.KeepsBilled, item)
@@ -558,10 +624,10 @@ func (a aliyun) releasePreview(ctx context.Context, cred *OpsCredential, in aliA
 	}
 	for _, ip := range instance.PublicIpAddress.IpAddress {
 		deletes = append(deletes, ip)
-		view.Deletes = append(view.Deletes, OpsPreviewItem{Kind: "ip", Name: ip})
+		view.Deletes = append(view.Deletes, OpsPreviewItem{Kind: "ip", Name: ip, ID: ip, ParentID: instance.InstanceID})
 	}
 	if instance.EipAddress.AllocationId != "" {
-		item := OpsPreviewItem{Kind: "ip", Name: instance.EipAddress.IpAddress}
+		item := OpsPreviewItem{Kind: "ip", Name: instance.EipAddress.IpAddress, ID: instance.EipAddress.AllocationId}
 		if in.ReleaseEIP != nil && *in.ReleaseEIP {
 			view.ReleaseEIPID = instance.EipAddress.AllocationId
 			deletes, view.Deletes = append(deletes, view.ReleaseEIPID), append(view.Deletes, item)
@@ -579,7 +645,7 @@ func (a aliyun) releasePreview(ctx context.Context, cred *OpsCredential, in aliA
 		if name == "" {
 			name = id
 		}
-		item := OpsPreviewItem{Kind: "security_group", Name: name}
+		item := OpsPreviewItem{Kind: "security_group", Name: name, ID: id}
 		if exclusive {
 			deletes, view.Deletes = append(deletes, id), append(view.Deletes, item)
 			view.DeleteGroups = append(view.DeleteGroups, id)
@@ -733,11 +799,17 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 	if quote != nil {
 		spec = quote.Spec
 	}
+	a.state.autoRelease = in.AutoReleaseAt != nil
 	if spec.InstanceType == "" || spec.Image == "" || spec.DiskGiB <= 0 {
 		return nil, ErrInput
 	}
 	var network cloudNetwork
 	var err error
+	if a.state.autoRelease {
+		if err := a.systemDiskOnly(ctx, cred, spec.Region, spec.Image); err != nil {
+			return nil, err
+		}
+	}
 	if spec.Ingress == aliWebsite {
 		network, err = a.ensureWebsiteNetwork(ctx, cred, spec, callID)
 	} else {
@@ -766,6 +838,9 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 			params.Set("HttpTokens", spec.MetadataTokens)
 		}
 		aliTags(params, spec.Tags, 2)
+		if in.AutoReleaseAt != nil {
+			params.Set("AutoReleaseTime", in.releaseAt())
+		}
 		dryRun := make(url.Values, len(params)+1)
 		for key, values := range params {
 			dryRun[key] = values
@@ -780,8 +855,10 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 			}
 		}
 	}
+	a.state.mayExist = true // from here on a failure may leave a server behind
 	err = a.rpc(ctx, cred, "ecs", spec.Region, "RunInstances", params, &response)
 	if err != nil {
+		a.state.mayExist = !definitelyRejected(err)
 		var rejected *UpstreamError
 		if errors.As(err, &rejected) && rejected.Status < 500 {
 			a.cleanupNetwork(ctx, cred, spec.Region, network)
@@ -796,11 +873,17 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 		return json.Marshal(cloudCreated{InstanceID: id, Region: spec.Region})
 	}
 	result := map[string]any{"instanceId": id, "region": spec.Region, "prices": quote.Prices}
+	a.state.instanceID, a.state.region = id, spec.Region
+	a.state.add("server", id)
+	if network.CreatedGroup {
+		a.state.add("security_group", network.SecurityGroupID)
+	}
 	if spec.PublicIP == "eip" {
 		address, err := a.allocateEIP(ctx, cred, spec, callID)
 		if err != nil {
 			return nil, aliPartialCreate(err)
 		}
+		a.state.add("ip", address.AllocationId)
 		if err := aliWait(ctx, func(attempt context.Context) (bool, error) {
 			instance, err := a.instance(attempt, cred, cloudArgs{Region: spec.Region, InstanceID: id})
 			if errors.Is(err, ErrInstanceMissing) {
@@ -820,6 +903,18 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 			}
 		}
 		result["eipId"], result["publicIpAddress"] = address.AllocationId, address.IpAddress
+	}
+	if a.state.autoRelease {
+		read, complete, err := a.readCreated(ctx, cred, spec.Region, id, wantsIP(spec), true)
+		a.state.addRead(spec, read)
+		if !complete {
+			if err == nil {
+				err = errUncertainOutcome
+			}
+			return nil, aliPartialCreate(err)
+		}
+		read.addTo(result, spec)
+		result["created"] = a.state.created
 	}
 	return json.Marshal(result)
 }

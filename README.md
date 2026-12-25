@@ -6,7 +6,8 @@ Alibaba Cloud operations for Kite. View the account, billing, resources,
 networks and DNS records. Preview and execute supported ECS and VPC operations,
 including creating, starting, stopping and releasing instances, attaching an
 elastic IP, and updating the website ingress profile. Kite handles approvals
-for these operations.
+for these operations. A new server can carry a release time, after which
+Alibaba Cloud releases it on its own.
 
 ## Connect an Alibaba Cloud account
 
