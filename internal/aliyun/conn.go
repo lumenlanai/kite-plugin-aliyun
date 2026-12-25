@@ -50,6 +50,9 @@ type Requester func(*http.Request) (*http.Response, error)
 type Outcome struct {
 	Status string          `json:"status"`
 	Result json.RawMessage `json:"result,omitempty"`
+	// NotCreated, beside an unknown status, says that Alibaba Cloud was read and
+	// holds neither a server nor an elastic IP made by the create.
+	NotCreated bool `json:"notCreated,omitempty"`
 }
 
 type UpstreamError struct {

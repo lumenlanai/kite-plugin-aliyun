@@ -134,7 +134,7 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 	if call.Name == reconcileTool {
 		raw := call.Meta[server.MetaReconcile]
 		if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return json.Marshal(Outcome{Status: "unknown"})
+			return nil, ErrInput
 		}
 		var original struct {
 			CallID    string          `json:"callId"`
@@ -179,7 +179,7 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 		}
 		if !reconcileIdentifier.MatchString(target.Region) ||
 			original.Tool != "create_server" && original.Tool != "ensure_network" && !reconcileIdentifier.MatchString(target.InstanceID) {
-			return json.Marshal(Outcome{Status: "unknown"})
+			return nil, ErrInput
 		}
 		// Release reconciliation reads the instance before cleaning up its groups
 		// for both an unknown operation and a previously successful release.

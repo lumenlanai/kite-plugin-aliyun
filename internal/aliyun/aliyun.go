@@ -204,6 +204,8 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 	if target.Region != "" {
 		regions = []string{target.Region}
 	}
+	// What a create that did not leave exactly one server is found to hold.
+	var held createState
 	for _, region := range regions {
 		if tool == "ensure_network" {
 			network, err := a.networkByCall(ctx, cred, region, callID)
@@ -217,13 +219,17 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			continue
 		}
 		if tool != "create_server" {
-			break
+			return Outcome{}, ErrUnknownTool
 		}
 		var found aliInstances
 		if err := a.rpc(ctx, cred, "ecs", region, "DescribeInstances", url.Values{
 			"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}, "PageSize": {"10"},
 		}, &found); err != nil {
 			return Outcome{Status: "unknown"}, err
+		}
+		// A reply without the list is not a read that found nothing.
+		if found.Instances.Instance == nil {
+			return Outcome{Status: "unknown"}, errUncertainOutcome
 		}
 		if len(found.Instances.Instance) == 1 {
 			id := found.Instances.Instance[0].InstanceID
@@ -279,8 +285,29 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			result, _ := json.Marshal(receipt)
 			return Outcome{Status: "succeeded", Result: result}, nil
 		}
+		for _, instance := range found.Instances.Instance {
+			held.add("server", instance.InstanceID)
+		}
+		// An elastic IP outlives its server and is still billed.
+		addresses, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
+		if err == nil && addresses == nil {
+			err = errUncertainOutcome
+		}
+		if err != nil {
+			return Outcome{Status: "unknown"}, err
+		}
+		for _, address := range addresses {
+			held.add("ip", address.AllocationId)
+		}
 	}
-	return Outcome{Status: "unknown"}, nil
+	if tool != "create_server" || len(regions) == 0 {
+		return Outcome{Status: "unknown"}, nil
+	}
+	if len(held.created) == 0 {
+		return Outcome{Status: "unknown", NotCreated: true}, nil
+	}
+	result, _ := json.Marshal(map[string]any{"created": held.created})
+	return Outcome{Status: "unknown", Result: result}, nil
 }
 
 func (a aliyun) rpc(ctx context.Context, cred *OpsCredential, product, region, action string, parameters url.Values, dest any) error {

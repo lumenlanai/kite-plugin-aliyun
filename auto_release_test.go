@@ -20,6 +20,7 @@ func TestAliyunAutoRelease(t *testing.T) {
 	var emptyReads, deletes int
 	var deleteStatus int
 	var unlistedOwner string
+	var override map[string]string // action to the reply that replaces the fixture's
 	bandwidth, deleteBody := `{"TradePrice":0.5,"Currency":"CNY"}`, ""
 	regular, diskPrice := "0.2362", "0.029"
 	plugin, err := newPlugin(func(req *http.Request) (*http.Response, error) {
@@ -32,6 +33,12 @@ func TestAliyunAutoRelease(t *testing.T) {
 			return nil, err
 		}
 		args := req.PostForm
+		if body := override[args.Get("Action")]; body != "" {
+			if strings.Contains(body, `"Code"`) {
+				return reply(500, body)
+			}
+			return reply(200, body)
+		}
 		switch args.Get("Action") {
 		case "DescribeSpotAdvice":
 			return reply(200, `{"AvailableSpotZones":{"AvailableSpotZone":[{"ZoneId":"us-west-1a","AvailableSpotResources":{"AvailableSpotResource":[{"InstanceType":"ecs.fixture","InterruptionRate":1}]}}]}}`)
@@ -265,4 +272,30 @@ func TestAliyunAutoRelease(t *testing.T) {
 		released = tc.empty == 3
 		contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, release)), tc.want)
 	}
+
+	// notCreated needs a complete read that finds neither a server nor an address.
+	const none, failed = `{"Instances":{"Instance":[]}}`, `{"Code":"InternalError"}`
+	for _, tc := range []struct{ servers, addresses, want string }{
+		{servers: none, want: `{"status":"unknown","notCreated":true}`},
+		{servers: none, addresses: `{"TotalCount":1,"EipAddresses":{"EipAddress":[{"AllocationId":"eip-1"}]}}`,
+			want: `{"status":"unknown","result":{"created":[{"kind":"ip","id":"eip-1"}]}}`},
+		{servers: `{"Instances":{"Instance":[{"InstanceId":"i-1"},{"InstanceId":"i-2"}]}}`,
+			want: `{"status":"unknown","result":{"created":[{"kind":"server","id":"i-1"},{"kind":"server","id":"i-2"}]}}`},
+		{servers: failed},
+		{servers: none, addresses: failed},
+		{servers: `{}`},
+		{servers: none, addresses: `{}`},
+	} {
+		override = map[string]string{"DescribeInstances": tc.servers, "DescribeEipAddresses": tc.addresses}
+		reply := callTool(t, plugin, "reconcile", "", "oc_auto", nil, original)
+		if tc.want == "" {
+			requireCode(t, reply, "ops_outcome_unknown")
+			if strings.Contains(string(reply.Content), "notCreated") {
+				t.Errorf("a failed read says notCreated: %s", reply.Content)
+			}
+		} else if got := string(requireResult(t, reply)); got != tc.want {
+			t.Errorf("servers %s: %s, want %s", tc.servers, got, tc.want)
+		}
+	}
+	requireCode(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, nil), "mcp_input_invalid")
 }
