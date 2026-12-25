@@ -71,15 +71,20 @@ func New(manifestJSON []byte, requester Requester) (*server.Server, error) {
 			}
 			do = client.Do
 		}
-		connector := aliyun{transport{do: do, entry: config.entry}}
+		connector := aliyun{transport: transport{do: do, entry: config.entry}}
 		if tool.Reconcilable {
 			reconcilable[tool.Name] = true
 		}
 		tools = append(tools, server.Tool{
 			Name: tool.Name, Description: tool.Description, InputSchema: tool.InputSchema,
 			Call: func(ctx context.Context, call server.Call) (server.Result, error) {
-				result, err := connector.invoke(ctx, call, reconcilable, timeout)
+				c := connector
+				c.state = &createState{}
+				result, err := c.invoke(ctx, call, reconcilable, timeout)
 				if err != nil {
+					if call.Name == "create_server" {
+						return c.state.failed(failureCode(err)), nil
+					}
 					return server.Result{}, failureCode(err)
 				}
 				return server.Result{StructuredContent: result}, nil
@@ -149,14 +154,19 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 		if err != nil {
 			return nil, err
 		}
-		var args struct{ Region, InstanceID string }
+		var args struct {
+			Region, InstanceID string
+			AutoReleaseAt      json.RawMessage
+		}
 		_ = json.Unmarshal(original.Arguments, &args)
 		target := ReconcileTarget{Region: args.Region, InstanceID: args.InstanceID}
 		switch original.Tool {
 		case "create_server":
+			target.AutoRelease = args.AutoReleaseAt != nil
 			if quote := frozen.Quote; quote != nil {
 				target.Region = quote.Spec.Region
 				target.NeedsEIP = quote.Spec.PublicIP == "eip"
+				target.WantsIP = wantsIP(quote.Spec)
 			}
 		case "ensure_network":
 			target.InstanceID = ""

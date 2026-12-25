@@ -44,6 +44,9 @@
           },
           "cursor": {
             "type": "string"
+          },
+          "callId": {
+            "type": "string"
           }
         },
         "additionalProperties": false
@@ -154,6 +157,15 @@
             "enum": [
               "required"
             ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "userData": {
+            "type": "string"
+          },
+          "autoReleaseAt": {
+            "type": "string"
           }
         },
         "required": [
@@ -280,6 +292,12 @@
             "enum": [
               "required"
             ]
+          },
+          "userData": {
+            "type": "string"
+          },
+          "autoReleaseAt": {
+            "type": "string"
           }
         },
         "required": [

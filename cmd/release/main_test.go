@@ -15,7 +15,7 @@ import (
 func TestBuild(t *testing.T) {
 	root, dist := t.TempDir(), t.TempDir()
 	t.Chdir(root)
-	manifest := []byte(" {\n  \"name\": \"fixture\", \"version\": \"1.0.0\", \"extensions\": {\"com.lumenlan.kite\": {\"protocol\": \"1.2\"}}\n}\n")
+	manifest := []byte(" {\n  \"name\": \"fixture\", \"version\": \"1.0.0\", \"extensions\": {\"com.lumenlan.kite\": {\"protocol\": \"1.3\"}}\n}\n")
 	if err := os.WriteFile("plugin.json", manifest, 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -53,8 +53,8 @@ func TestBuild(t *testing.T) {
 	if err := decoder.Decode(&got); err != nil {
 		t.Fatal(err)
 	}
-	if got.Name != "fixture" || got.Version != "1.0.0" || got.Protocol != "1.2" ||
-		got.MinCore != "v0.52.0" || got.Source != "official" ||
+	if got.Name != "fixture" || got.Version != "1.0.0" || got.Protocol != "1.3" ||
+		got.MinCore != "v0.53.0" || got.Source != "official" ||
 		got.ManifestSHA256 != fmt.Sprintf("%x", sha256.Sum256(manifest)) {
 		t.Fatalf("unexpected release metadata: %s", raw)
 	}

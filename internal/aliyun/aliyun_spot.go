@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type aliArgs struct {
@@ -24,6 +25,10 @@ type aliArgs struct {
 	EIPID       string   `json:"eipId"`
 	ReleaseEIP  *bool    `json:"releaseEip"`
 	RealIPCIDRs []string `json:"realIpCidrs"`
+
+	// AutoReleaseAt is kept raw so that a null or empty value is refused
+	// instead of being read as absent.
+	AutoReleaseAt json.RawMessage `json:"autoReleaseAt"`
 }
 
 const aliWebsite = "cloudflare-https"
@@ -84,7 +89,7 @@ func canonicalAliyunEffect(fields json.RawMessage) (json.RawMessage, error) {
 }
 
 func (in aliArgs) enhanced() bool {
-	return in.Spot != nil || in.SystemDiskCategory != "" || in.PublicIP != "" ||
+	return in.AutoReleaseAt != nil || in.Spot != nil || in.SystemDiskCategory != "" || in.PublicIP != "" ||
 		in.Ingress == aliWebsite || len(in.Tags) > 0 || in.MetadataTokens != "" ||
 		in.BandwidthMbps != 0 && in.BandwidthMbps != 5
 }
@@ -103,6 +108,12 @@ func (in aliArgs) validate() error {
 		in.MetadataTokens != "" && in.MetadataTokens != "required" ||
 		in.BandwidthMbps < 0 || in.BandwidthMbps > 100 || len(in.Tags) > 5 {
 		return ErrInput
+	}
+	if in.AutoReleaseAt != nil {
+		// Only the format is checked: the time is sent on exactly as given.
+		if _, err := time.Parse("2006-01-02T15:04:05Z", in.releaseAt()); err != nil {
+			return ErrInput
+		}
 	}
 	for key, value := range in.Tags {
 		lower := strings.ToLower(key)
@@ -128,6 +139,12 @@ func (in aliArgs) validate() error {
 		}
 	}
 	return nil
+}
+
+func (in aliArgs) releaseAt() string {
+	var at string
+	_ = json.Unmarshal(in.AutoReleaseAt, &at)
+	return at
 }
 
 func (a aliyun) cloudflareRanges(ctx context.Context) (*OpsCloudflareRanges, error) {
@@ -361,6 +378,11 @@ func (a aliyun) detailedPrices(ctx context.Context, cred *OpsCredential, spec Op
 			return prices, "", errBadReply
 		}
 		prices.OnDemandPerHour = regular.TradePrice
+		for _, detail := range regular.DetailInfos.DetailInfo {
+			if detail.Resource == "instanceType" {
+				prices.onDemandCompute = detail.TradePrice
+			}
+		}
 	}
 	if spec.PublicIP == "eip" {
 		if err := a.eipPrices(ctx, cred, spec, &prices); err != nil {
@@ -413,6 +435,20 @@ func aliQuoteLines(quote OpsServerQuote, start bool) []LocalText {
 }
 
 func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliArgs, start bool) (json.RawMessage, error) {
+	// a is a copy, so reading the vendor's clock from replies stays in this call.
+	var vendorTime string
+	if in.AutoReleaseAt != nil {
+		send := a.do
+		a.do = func(req *http.Request) (*http.Response, error) {
+			resp, err := send(req)
+			if err == nil && strings.HasSuffix(req.URL.Hostname(), ".aliyuncs.com") {
+				if at, parseErr := http.ParseTime(resp.Header.Get("Date")); parseErr == nil {
+					vendorTime = at.UTC().Format(time.RFC3339)
+				}
+			}
+			return resp, err
+		}
+	}
 	frozen := aliyunQuoteFrom(ctx)
 	spec := in.spec()
 	if start {
@@ -513,6 +549,13 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	if unit == nil {
 		return nil, errBadReply
 	}
+	cost := &OpsQuote{Unit: *unit, Per: "hour", MonthlyEstimate: estimate}
+	if in.AutoReleaseAt != nil && !start {
+		cost.MaxPerHour, cost.VendorTime = maxPerHour(spec, prices), vendorTime
+		if cost.Traffic, err = a.traffic(ctx, cred, spec, prices); err != nil {
+			return nil, err
+		}
+	}
 	view := struct {
 		OpsPreview
 		HashFields  []any          `json:"hashFields"`
@@ -522,7 +565,7 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 		OpsPreview: OpsPreview{
 			Summary: LocalText{ZH: text("zh", label, nil), EN: text("en", label, nil)},
 			Lines:   aliQuoteLines(quote, start),
-			Quote:   &OpsQuote{Unit: *unit, Per: "hour", MonthlyEstimate: estimate},
+			Quote:   cost,
 		},
 		HashFields: []any{spec, quote.PriceCeiling}, Spec: spec, ServerQuote: quote,
 	}

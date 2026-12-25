@@ -76,6 +76,8 @@ type OpsResource struct {
 	DeviceID        string       `json:"deviceId,omitempty"`
 	KiteManaged     bool         `json:"kiteManaged,omitempty"`
 	Actions         []string     `json:"actions"`
+	ReleaseAt       string       `json:"releaseAt,omitempty"`
+	CallID          string       `json:"callId,omitempty"`
 }
 
 type OpsQuote struct {
@@ -85,6 +87,16 @@ type OpsQuote struct {
 	Bandwidth       *Money `json:"bandwidth,omitempty"`
 	MonthlyEstimate *Money `json:"monthlyEstimate,omitempty"`
 	RevalidatedAt   string `json:"revalidatedAt,omitempty"`
+
+	// Set for quotes of servers with a release time.
+	MaxPerHour *Money      `json:"maxPerHour,omitempty"` // the instance alone, without its disk
+	Traffic    *OpsTraffic `json:"traffic,omitempty"`
+	VendorTime string      `json:"vendorTime,omitempty"`
+}
+
+type OpsTraffic struct {
+	UnitPerGB     Money `json:"unitPerGB"`
+	BandwidthMbps int   `json:"bandwidthMbps"`
 }
 
 type OpsPreviewItem struct {
@@ -94,6 +106,11 @@ type OpsPreviewItem struct {
 	Note    *LocalText `json:"note,omitempty"`
 	Cost    *Money     `json:"cost,omitempty"`
 	CostPer string     `json:"costPer,omitempty"`
+
+	// ID, ParentID and Auto let the host check what a release would delete.
+	ID       string `json:"id,omitempty"`
+	ParentID string `json:"parentId,omitempty"`
+	Auto     bool   `json:"auto,omitempty"` // a snapshot Alibaba Cloud took by itself
 }
 
 type OpsPreview struct {
@@ -153,6 +170,7 @@ type OpsServerPrices struct {
 	EIPIdlePerHour   json.Number `json:"eipIdlePerHour,omitempty"`
 	EIPTrafficPerGB  json.Number `json:"eipTrafficPerGB,omitempty"`
 	InterruptionRate *float64    `json:"interruptionRate,omitempty"`
+	onDemandCompute  json.Number
 }
 
 type OpsServerQuote struct {

@@ -85,8 +85,8 @@ func TestResourceActionManifest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if m.Protocol != "1.2" {
-		t.Fatalf("plugin protocol = %q, want 1.2", m.Protocol)
+	if m.Protocol != "1.3" {
+		t.Fatalf("plugin protocol = %q, want 1.3", m.Protocol)
 	}
 	want := map[string]*manifest.ResourceAction{
 		"start_server": {Action: "start", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{

@@ -183,6 +183,7 @@ type cloudArgs struct {
 	UserData      string   `json:"userData"`
 	SSHCIDRs      []string `json:"sshCidrs"`
 	DeleteDisks   *bool    `json:"deleteDisks"`
+	CallID        string   `json:"callId"` // list_resources: only what this call created
 }
 
 type cloudQuote struct {
@@ -210,6 +211,8 @@ type ReconcileTarget struct {
 	DeleteGroups []string `json:"deleteGroups,omitempty"`
 	ReleaseEIPID string   `json:"releaseEipId,omitempty"`
 	NeedsEIP     bool     `json:"needsEip,omitempty"`
+	AutoRelease  bool     `json:"autoRelease,omitempty"`
+	WantsIP      bool     `json:"wantsIp,omitempty"`
 }
 
 func WithReconcileTarget(ctx context.Context, target ReconcileTarget) context.Context {
