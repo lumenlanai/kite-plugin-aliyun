@@ -82,8 +82,8 @@ func New(manifestJSON []byte, requester Requester) (*server.Server, error) {
 				c.state = &createState{}
 				result, err := c.invoke(ctx, call, reconcilable, timeout)
 				if err != nil {
-					if call.Name == "create_server" {
-						return c.state.failed(failureCode(err)), nil
+					if call.Name == "create_server" || errors.Is(err, errImage) {
+						return c.state.failed(err), nil
 					}
 					return server.Result{}, failureCode(err)
 				}

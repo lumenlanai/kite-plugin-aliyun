@@ -19,6 +19,7 @@ func TestAliyunAutoRelease(t *testing.T) {
 	var noDisks, readFails, released, dataImage, diskFails, eipBound, pending bool
 	var emptyReads, deletes int
 	var deleteStatus int
+	var unlistedOwner string
 	bandwidth, deleteBody := `{"TradePrice":0.5,"Currency":"CNY"}`, ""
 	regular, diskPrice := "0.2362", "0.029"
 	plugin, err := newPlugin(func(req *http.Request) (*http.Response, error) {
@@ -48,7 +49,10 @@ func TestAliyunAutoRelease(t *testing.T) {
 			if dataImage {
 				mappings += `,{"Type":"data"}`
 			}
-			return reply(200, `{"Images":{"Image":[{"ImageId":"ubuntu","DiskDeviceMappings":{"DiskDeviceMapping":[`+mappings+`]}}]}}`)
+			if unlistedOwner != "" {
+				mappings = ""
+			}
+			return reply(200, `{"Images":{"Image":[{"ImageId":"ubuntu","ImageOwnerAlias":"`+unlistedOwner+`","DiskDeviceMappings":{"DiskDeviceMapping":[`+mappings+`]}}]}}`)
 		case "GetPayAsYouGoPrice":
 			return reply(200, `{"Success":true,"Data":{"Currency":"CNY","ModuleDetails":{"ModuleDetail":[{"ModuleCode":"`+args.Get("ModuleList.1.ModuleCode")+`","CostAfterDiscount":0.5}]}}}`)
 		case "DescribeEipAddresses":
@@ -215,6 +219,16 @@ func TestAliyunAutoRelease(t *testing.T) {
 	if sentTime != "" {
 		t.Fatal("an image with data disks was used")
 	}
+
+	// An image that lists no disks is accepted only when it is Alibaba Cloud's own.
+	dataImage, unlistedOwner = false, "system"
+	requireResult(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil))
+	requireResult(t, callTool(t, plugin, "create_server", args, "oc_auto", quote, nil))
+	unlistedOwner = "self"
+	custom := callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil)
+	requireCode(t, custom, "mcp_input_invalid")
+	contains(t, custom.Content, `"field":"image"`)
+	unlistedOwner = ""
 
 	listed := requireResult(t, callTool(t, plugin, "list_resources", `{"region":"us-west-1","callId":"oc_auto"}`, "", nil, nil))
 	contains(t, listed, `"releaseAt":"2030-01-02T03:04:00Z","callId":"oc_auto"`)

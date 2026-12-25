@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math/big"
 	"net/http"
 	"net/url"
@@ -32,8 +33,11 @@ type createState struct {
 
 // failed marks a failure with notCreated only when no server can exist: the
 // real create request was never sent, or Alibaba Cloud refused it.
-func (s *createState) failed(code operationCode) server.Result {
-	body := map[string]any{}
+func (s *createState) failed(err error) server.Result {
+	code, body, detail := failureCode(err), map[string]any{}, ""
+	if errors.Is(err, errImage) {
+		body["field"], detail = "image", " (image)"
+	}
 	if !s.mayExist {
 		body["notCreated"] = true
 	} else if s.autoRelease {
@@ -43,7 +47,7 @@ func (s *createState) failed(code operationCode) server.Result {
 		}
 	}
 	body["code"] = string(code)
-	text, _ := json.Marshal(map[string]string{"type": "text", "text": "Tool execution failed: " + string(code)})
+	text, _ := json.Marshal(map[string]string{"type": "text", "text": "Tool execution failed: " + string(code) + detail})
 	return server.Result{Content: []json.RawMessage{text}, StructuredContent: body, IsError: true}
 }
 
@@ -110,14 +114,18 @@ func (s createdServer) addTo(receipt map[string]any, spec OpsServerSpec) {
 	}
 }
 
+// errImage rejects the chosen image, so that the caller knows what to change.
+var errImage = fmt.Errorf("%w: image", ErrInput)
+
 // systemDiskOnly refuses an image that brings data disks. They could not be
 // told apart from disks attached later, so no release could remove them.
+// An image of Alibaba Cloud's own that lists no disks at all is accepted.
 func (a aliyun) systemDiskOnly(ctx context.Context, cred *OpsCredential, region, image string) error {
 	var response struct {
 		Images struct {
 			Image []struct {
-				ImageID            string
-				DiskDeviceMappings struct{ DiskDeviceMapping []struct{ Type string } }
+				ImageID, ImageOwnerAlias string
+				DiskDeviceMappings       struct{ DiskDeviceMapping []struct{ Type string } }
 			}
 		}
 	}
@@ -125,13 +133,17 @@ func (a aliyun) systemDiskOnly(ctx context.Context, cred *OpsCredential, region,
 		return err
 	}
 	found := response.Images.Image
-	if len(found) != 1 || found[0].ImageID != image || len(found[0].DiskDeviceMappings.DiskDeviceMapping) == 0 {
-		return ErrInput
+	if len(found) != 1 || found[0].ImageID != image {
+		return errImage
 	}
-	for _, disk := range found[0].DiskDeviceMappings.DiskDeviceMapping {
+	disks := found[0].DiskDeviceMappings.DiskDeviceMapping
+	for _, disk := range disks {
 		if !strings.EqualFold(disk.Type, "system") {
-			return ErrInput
+			return errImage
 		}
+	}
+	if len(disks) == 0 && found[0].ImageOwnerAlias != "system" {
+		return errImage
 	}
 	return nil
 }
