@@ -20,7 +20,7 @@ func TestAliyunAutoRelease(t *testing.T) {
 	var emptyReads, deletes int
 	var deleteStatus int
 	bandwidth, deleteBody := `{"TradePrice":0.5,"Currency":"CNY"}`, ""
-	regular := "0.2362"
+	regular, diskPrice := "0.2362", "0.029"
 	plugin, err := newPlugin(func(req *http.Request) (*http.Response, error) {
 		requests++
 		reply := func(status int, body string) (*http.Response, error) {
@@ -42,7 +42,7 @@ func TestAliyunAutoRelease(t *testing.T) {
 			if args.Get("SpotStrategy") != "" {
 				compute = "0.0213"
 			}
-			return reply(200, `{"PriceInfo":{"Price":{"TradePrice":0.05,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":`+compute+`},{"Resource":"systemDisk","TradePrice":0.029}]}}}}`)
+			return reply(200, `{"PriceInfo":{"Price":{"TradePrice":0.05,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":`+compute+`},{"Resource":"systemDisk","TradePrice":`+diskPrice+`}]}}}}`)
 		case "DescribeImages":
 			mappings := `{"Type":"system"}`
 			if dataImage {
@@ -206,7 +206,9 @@ func TestAliyunAutoRelease(t *testing.T) {
 	}
 	bandwidth, regular = `{"TradePrice":0.5,"Currency":"CNY"}`, "0"
 	requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "server_billing_unknown")
-	regular, dataImage, sentTime = "0.2362", true, ""
+	regular, diskPrice = "0.2362", "0"
+	requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "server_billing_unknown")
+	diskPrice, dataImage, sentTime = "0.029", true, ""
 	requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "mcp_input_invalid")
 	refused := callTool(t, plugin, "create_server", args, "oc_auto", quote, nil)
 	contains(t, refused.Content, `"notCreated":true`)
@@ -230,6 +232,9 @@ func TestAliyunAutoRelease(t *testing.T) {
 		deleteStatus, deleteBody = 404, `{"Code":"`+code+`"}`
 		contains(t, requireResult(t, callTool(t, plugin, "release_server", elsewhere, "oc_release", preview, nil)), `"alreadyReleased":true`)
 	}
+	// Keeping the system disk needs the instance, so nothing is requested.
+	keep := strings.Replace(target, "}", `,"deleteDisks":false}`, 1)
+	requireCode(t, callTool(t, plugin, "release_server", keep, "oc_release", preview, nil), "ops_outcome_unknown")
 	deleteStatus, deleteBody = 200, `{"RequestId":"released"}`
 	contains(t, requireResult(t, callTool(t, plugin, "release_server", target, "oc_release", preview, nil)), `"RequestId":"released"`)
 	if deletes != 3 {

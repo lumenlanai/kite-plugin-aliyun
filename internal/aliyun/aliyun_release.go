@@ -222,7 +222,7 @@ func maxPerHour(spec OpsServerSpec, prices OpsServerPrices) *Money {
 	most := prices.ComputePerHour
 	if spec.Spot != nil {
 		regular := positivePrice(prices.onDemandCompute)
-		if regular == nil || regular.Sign() == 0 {
+		if regular == nil {
 			return nil
 		}
 		most = prices.onDemandCompute
