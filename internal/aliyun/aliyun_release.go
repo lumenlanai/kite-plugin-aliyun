@@ -98,6 +98,52 @@ func (s *createState) addRead(spec OpsServerSpec, read createdServer) {
 	}
 }
 
+// addSystemDisk records the system disk of a server the call made. A failed
+// read records nothing.
+func (a aliyun) addSystemDisk(ctx context.Context, cred *OpsCredential, region, id string, state *createState) {
+	disks, _ := a.disks(ctx, cred, cloudArgs{Region: region, InstanceID: id})
+	state.addRead(OpsServerSpec{}, createdServer{disks: disks})
+}
+
+// withinPreview refuses a release that would now remove a disk, automatic
+// snapshot or public address that its preview did not list.
+func (a aliyun) withinPreview(ctx context.Context, cred *OpsCredential, in aliArgs, instance aliInstance, disks []aliDisk) error {
+	removed := slices.Clone(instance.PublicIpAddress.IpAddress)
+	for _, disk := range disks {
+		remove := disk.DeleteWithInstance
+		if disk.Type == "system" && in.DeleteDisks != nil {
+			remove = *in.DeleteDisks
+		}
+		if !remove {
+			continue
+		}
+		removed = append(removed, disk.DiskId)
+		if !disk.DeleteAutoSnapshot {
+			continue
+		}
+		var response struct {
+			Snapshots struct {
+				Snapshot []struct{ SnapshotId, SnapshotType string }
+			}
+		}
+		if err := a.rpc(ctx, cred, "ecs", in.Region, "DescribeSnapshots", url.Values{"DiskId": {disk.DiskId}, "PageSize": {"100"}}, &response); err != nil {
+			return err
+		}
+		for _, snapshot := range response.Snapshots.Snapshot {
+			if strings.EqualFold(snapshot.SnapshotType, "auto") || strings.EqualFold(snapshot.SnapshotType, "timer") {
+				removed = append(removed, snapshot.SnapshotId)
+			}
+		}
+	}
+	previewed := reconcileTarget(ctx).Deletes
+	for _, id := range removed {
+		if !slices.Contains(previewed, id) {
+			return ErrAliyunPreviewStale
+		}
+	}
+	return nil
+}
+
 type createdServer struct {
 	instance aliInstance
 	disks    []aliDisk

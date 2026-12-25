@@ -215,6 +215,7 @@ type ReconcileTarget struct {
 	ReleaseEIPID string   `json:"releaseEipId,omitempty"`
 	NeedsEIP     bool     `json:"needsEip,omitempty"`
 	AutoRelease  bool     `json:"autoRelease,omitempty"`
+	Deletes      []string `json:"deletes,omitempty"` // what a release preview listed
 }
 
 func WithReconcileTarget(ctx context.Context, target ReconcileTarget) context.Context {
