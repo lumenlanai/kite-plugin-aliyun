@@ -130,9 +130,6 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		if err != nil {
 			return nil, err
 		}
-		if err := a.withinPreview(ctx, cred, in, instance, disks); err != nil {
-			return nil, err
-		}
 		if in.DeleteDisks != nil && !missing {
 			for _, disk := range disks {
 				if disk.Type == "system" && disk.DeleteWithInstance != *in.DeleteDisks {
