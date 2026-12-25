@@ -99,6 +99,7 @@ type invocationPreview struct {
 	Quote        *OpsServerQuote `json:"serverQuote"`
 	HashFields   json.RawMessage `json:"hashFields"`
 	ReleaseEIPID string          `json:"releaseEipId"`
+	Region       string          `json:"region"` // of a release preview
 	DeleteGroups []string        `json:"deleteGroups"`
 }
 
@@ -166,11 +167,13 @@ func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[s
 			if quote := frozen.Quote; quote != nil {
 				target.Region = quote.Spec.Region
 				target.NeedsEIP = quote.Spec.PublicIP == "eip"
-				target.WantsIP = wantsIP(quote.Spec)
 			}
 		case "ensure_network":
 			target.InstanceID = ""
 		case "release_server":
+			if frozen.Region != "" {
+				target.Region = frozen.Region
+			}
 			target.DeleteGroups = frozen.DeleteGroups
 			target.ReleaseEIPID = frozen.ReleaseEIPID
 		}
@@ -222,7 +225,7 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		}
 		ctx = WithAliyunEffect(ctx, canonical)
 	}
-	return WithReconcileTarget(ctx, ReconcileTarget{ReleaseEIPID: preview.ReleaseEIPID}), preview, nil
+	return WithReconcileTarget(ctx, ReconcileTarget{ReleaseEIPID: preview.ReleaseEIPID, Region: preview.Region}), preview, nil
 }
 
 type operationCode string

@@ -16,7 +16,11 @@ func TestAliyunAutoRelease(t *testing.T) {
 	var runStatus, requests int
 	var runBody, sentTime string
 	var runErr error
-	var noDisks, readFails, released bool
+	var noDisks, readFails, released, dataImage, diskFails, eipBound, pending bool
+	var emptyReads, deletes int
+	var deleteStatus int
+	bandwidth, deleteBody := `{"TradePrice":0.5,"Currency":"CNY"}`, ""
+	regular := "0.2362"
 	plugin, err := newPlugin(func(req *http.Request) (*http.Response, error) {
 		requests++
 		reply := func(status int, body string) (*http.Response, error) {
@@ -32,13 +36,36 @@ func TestAliyunAutoRelease(t *testing.T) {
 			return reply(200, `{"AvailableSpotZones":{"AvailableSpotZone":[{"ZoneId":"us-west-1a","AvailableSpotResources":{"AvailableSpotResource":[{"InstanceType":"ecs.fixture","InterruptionRate":1}]}}]}}`)
 		case "DescribePrice":
 			if args.Get("ResourceType") == "bandwidth" {
-				return reply(200, `{"PriceInfo":{"Price":{"TradePrice":0.5,"Currency":"CNY"}}}`)
+				return reply(200, `{"PriceInfo":{"Price":`+bandwidth+`}}`)
 			}
-			compute := "0.2362"
+			compute := regular
 			if args.Get("SpotStrategy") != "" {
 				compute = "0.0213"
 			}
 			return reply(200, `{"PriceInfo":{"Price":{"TradePrice":0.05,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":`+compute+`},{"Resource":"systemDisk","TradePrice":0.029}]}}}}`)
+		case "DescribeImages":
+			mappings := `{"Type":"system"}`
+			if dataImage {
+				mappings += `,{"Type":"data"}`
+			}
+			return reply(200, `{"Images":{"Image":[{"ImageId":"ubuntu","DiskDeviceMappings":{"DiskDeviceMapping":[`+mappings+`]}}]}}`)
+		case "GetPayAsYouGoPrice":
+			return reply(200, `{"Success":true,"Data":{"Currency":"CNY","ModuleDetails":{"ModuleDetail":[{"ModuleCode":"`+args.Get("ModuleList.1.ModuleCode")+`","CostAfterDiscount":0.5}]}}}`)
+		case "DescribeEipAddresses":
+			if eipBound {
+				return reply(200, `{"TotalCount":1,"EipAddresses":{"EipAddress":[{"AllocationId":"eip-1","IpAddress":"203.0.113.5","Status":"InUse","InstanceId":"i-1","InstanceType":"EcsInstance"}]}}`)
+			}
+			return reply(200, `{"TotalCount":0,"EipAddresses":{"EipAddress":[]}}`)
+		case "AllocateEipAddress":
+			return reply(200, `{"AllocationId":"eip-1","EipAddress":"203.0.113.5"}`)
+		case "AssociateEipAddress":
+			return reply(500, `{"Code":"InternalError"}`)
+		case "DeleteInstances":
+			deletes++
+			if args.Get("RegionId") != "us-west-1" {
+				return nil, fmt.Errorf("release left the previewed region")
+			}
+			return reply(deleteStatus, deleteBody)
 		case "DescribeVSwitches":
 			return reply(200, `{"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-1","VpcId":"vpc-1","ZoneId":"us-west-1a"}]}}`)
 		case "DescribeSecurityGroups":
@@ -63,15 +90,26 @@ func TestAliyunAutoRelease(t *testing.T) {
 			if readFails {
 				return reply(500, `{"Code":"InternalError"}`)
 			}
+			if args.Get("InstanceIds") != "" && emptyReads > 0 {
+				emptyReads--
+				return reply(200, `{"Instances":{"Instance":[]}}`)
+			}
 			if released {
 				return reply(200, `{"Instances":{"Instance":[]}}`)
 			}
-			return reply(200, `{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-1","Status":"Running","AutoReleaseTime":"2030-01-02T03:04Z","PublicIpAddress":{"IpAddress":["203.0.113.7"]},"SecurityGroupIds":{"SecurityGroupId":["sg-1"]},"Tags":{"Tag":[{"TagKey":"kite-call","TagValue":"oc_auto"}]}}]}}`)
+			status := "Running"
+			if pending {
+				status = "Pending"
+			}
+			return reply(200, `{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-1","Status":"`+status+`","AutoReleaseTime":"2030-01-02T03:04Z","PublicIpAddress":{"IpAddress":["203.0.113.7"]},"EipAddress":{"AllocationId":"eip-user","IpAddress":"203.0.113.99"},"SecurityGroupIds":{"SecurityGroupId":["sg-1"]},"Tags":{"Tag":[{"TagKey":"kite-call","TagValue":"oc_auto"}]}}]}}`)
 		case "DescribeDisks":
+			if diskFails {
+				return reply(500, `{"Code":"InternalError"}`)
+			}
 			if noDisks {
 				return reply(200, `{"Disks":{"Disk":[]}}`)
 			}
-			return reply(200, `{"Disks":{"Disk":[{"DiskId":"d-1","Type":"system","DeleteWithInstance":true,"DeleteAutoSnapshot":true}]}}`)
+			return reply(200, `{"Disks":{"Disk":[{"DiskId":"d-1","Type":"system","DeleteWithInstance":true,"DeleteAutoSnapshot":true},{"DiskId":"d-user","Type":"data"}]}}`)
 		case "DescribeSnapshots":
 			return reply(200, `{"Snapshots":{"Snapshot":[{"SnapshotId":"s-auto","SnapshotType":"auto"},{"SnapshotId":"s-user","SnapshotType":"user"}]}}`)
 		}
@@ -110,7 +148,7 @@ func TestAliyunAutoRelease(t *testing.T) {
 		{name: "timed out", err: context.DeadlineExceeded, code: "ops_outcome_unknown"},
 		{name: "unreadable reply", status: 200, body: `{"InstanceIdSets":`, code: "ops_outcome_unknown"},
 		{name: "readback failed", status: 200, body: ran, readFails: true, code: "ops_outcome_unknown", known: `"created":[{"kind":"server","id":"i-1"},{"kind":"security_group","id":"sg-1"}]`},
-		{name: "disks not visible", status: 200, body: ran, noDisks: true, code: "ops_outcome_unknown", known: `{"kind":"server","id":"i-1"},{"kind":"ip","id":"203.0.113.7"}`},
+		{name: "disks not visible", status: 200, body: ran, noDisks: true, code: "ops_outcome_unknown", known: `{"kind":"security_group","id":"sg-1"},{"kind":"ip","id":"203.0.113.7"}]`},
 	} {
 		runStatus, runBody, runErr, readFails, noDisks = tc.status, tc.body, tc.err, tc.readFails, tc.noDisks
 		reply := callTool(t, plugin, "create_server", args, "oc_auto", quote, nil)
@@ -122,7 +160,8 @@ func TestAliyunAutoRelease(t *testing.T) {
 
 	runStatus, runBody, runErr, readFails, noDisks = 200, ran, nil, false, false
 	receipt := requireResult(t, callTool(t, plugin, "create_server", args, "oc_auto", quote, nil))
-	const created = `"created":[{"kind":"server","id":"i-1"},{"kind":"disk","id":"d-1"},{"kind":"ip","id":"203.0.113.7"},{"kind":"security_group","id":"sg-1"}]`
+	// The data disk and elastic IP on the server were not made by this call.
+	const created = `"created":[{"kind":"server","id":"i-1"},{"kind":"security_group","id":"sg-1"},{"kind":"disk","id":"d-1"},{"kind":"ip","id":"203.0.113.7"}]`
 	for _, want := range []string{created, `"publicIpAddress":"203.0.113.7"`, `"releaseAt":"2030-01-02T03:04:00Z"`} {
 		contains(t, receipt, want)
 	}
@@ -145,6 +184,36 @@ func TestAliyunAutoRelease(t *testing.T) {
 		}
 	}
 
+	// A known elastic IP survives every later failure, here and when reconciling.
+	eipArgs := strings.Replace(args, `"diskGiB"`, `"publicIp":"eip","diskGiB"`, 1)
+	eipQuote := requireResult(t, callTool(t, plugin, "quote_server", eipArgs, "oc_auto", nil, nil))
+	for _, bound := range []bool{false, true} {
+		eipBound, diskFails = bound, bound
+		reply := callTool(t, plugin, "create_server", eipArgs, "oc_auto", eipQuote, nil)
+		requireCode(t, reply, "ops_outcome_unknown")
+		contains(t, reply.Content, `{"kind":"ip","id":"eip-1"}`)
+	}
+	diskFails, pending = false, true // still bound to the address, not yet running
+	original["preview"] = eipQuote
+	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, original)), `{"kind":"ip","id":"eip-1"}`)
+	eipBound, pending = false, false
+	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, original)), `{"kind":"ip","id":"eip-1"}`)
+
+	// A quote missing a price or naming an image with data disks is refused.
+	for _, price := range []string{`{"TradePrice":0,"Currency":"CNY"}`, `{"TradePrice":0.5,"Currency":"USD"}`, `{"Currency":"CNY"}`} {
+		bandwidth = price
+		requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "server_billing_unknown")
+	}
+	bandwidth, regular = `{"TradePrice":0.5,"Currency":"CNY"}`, "0"
+	requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "server_billing_unknown")
+	regular, dataImage, sentTime = "0.2362", true, ""
+	requireCode(t, callTool(t, plugin, "quote_server", args, "oc_auto", nil, nil), "mcp_input_invalid")
+	refused := callTool(t, plugin, "create_server", args, "oc_auto", quote, nil)
+	contains(t, refused.Content, `"notCreated":true`)
+	if sentTime != "" {
+		t.Fatal("an image with data disks was used")
+	}
+
 	listed := requireResult(t, callTool(t, plugin, "list_resources", `{"region":"us-west-1","callId":"oc_auto"}`, "", nil, nil))
 	contains(t, listed, `"releaseAt":"2030-01-02T03:04:00Z","callId":"oc_auto"`)
 
@@ -154,7 +223,27 @@ func TestAliyunAutoRelease(t *testing.T) {
 		`"id":"s-user","parentId":"d-1"}`, `"id":"203.0.113.7","parentId":"i-1"`, `"id":"sg-1"`} {
 		contains(t, preview, want)
 	}
+	// An empty read alone releases nothing; Alibaba Cloud has to answer.
 	released = true
-	gone := requireResult(t, callTool(t, plugin, "release_server", target, "oc_release", preview, nil))
-	contains(t, gone, `"alreadyReleased":true`)
+	elsewhere := strings.Replace(target, "us-west-1", "cn-hangzhou", 1)
+	for _, code := range []string{"InvalidInstanceId.NotFound", "InvalidInstanceIds.NotFound"} {
+		deleteStatus, deleteBody = 404, `{"Code":"`+code+`"}`
+		contains(t, requireResult(t, callTool(t, plugin, "release_server", elsewhere, "oc_release", preview, nil)), `"alreadyReleased":true`)
+	}
+	deleteStatus, deleteBody = 200, `{"RequestId":"released"}`
+	contains(t, requireResult(t, callTool(t, plugin, "release_server", target, "oc_release", preview, nil)), `"RequestId":"released"`)
+	if deletes != 3 {
+		t.Fatalf("release requests = %d, want 3", deletes)
+	}
+	released = false
+	release := map[string]any{"callId": "oc_release", "tool": "release_server", "status": "unknown", "preview": preview,
+		"arguments": map[string]any{"region": "cn-hangzhou", "instanceId": "i-1"}}
+	for _, tc := range []struct {
+		empty int
+		want  string
+	}{{1, `"status":"unknown"`}, {3, `"status":"succeeded"`}} {
+		emptyReads = tc.empty
+		released = tc.empty == 3
+		contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_release", nil, release)), tc.want)
+	}
 }

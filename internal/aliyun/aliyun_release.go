@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math/big"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -70,25 +71,27 @@ func releaseTime(value string) string {
 	return ""
 }
 
-func createdResources(instance aliInstance, disks []aliDisk, groups []string) []createdResource {
-	var created []createdResource
-	add := func(kind, id string) {
-		if id != "" {
-			created = append(created, createdResource{Kind: kind, ID: id})
+// add records resources by identifier. What is already known is never dropped.
+func (s *createState) add(kind, id string) {
+	if item := (createdResource{Kind: kind, ID: id}); id != "" && !slices.Contains(s.created, item) {
+		s.created = append(s.created, item)
+	}
+}
+
+// addRead records what the create request itself made on a new server: the
+// system disk and, if one was asked for, the random public address. Anything
+// else found on the server may have been attached by hand.
+func (s *createState) addRead(spec OpsServerSpec, read createdServer) {
+	for _, disk := range read.disks {
+		if strings.EqualFold(disk.Type, "system") {
+			s.add("disk", disk.DiskId)
 		}
 	}
-	add("server", instance.InstanceID)
-	for _, disk := range disks {
-		add("disk", disk.DiskId)
+	if aliECSBandwidth(spec) > 0 {
+		for _, ip := range read.instance.PublicIpAddress.IpAddress {
+			s.add("ip", ip)
+		}
 	}
-	for _, ip := range instance.PublicIpAddress.IpAddress {
-		add("ip", ip)
-	}
-	add("ip", instance.EipAddress.AllocationId)
-	for _, group := range groups {
-		add("security_group", group)
-	}
-	return created
 }
 
 type createdServer struct {
@@ -96,14 +99,41 @@ type createdServer struct {
 	disks    []aliDisk
 }
 
-func (s createdServer) addTo(receipt map[string]any, groups []string) {
-	receipt["created"] = createdResources(s.instance, s.disks, groups)
-	if addresses := opsPublicAddresses(s.instance.PublicIpAddress.IpAddress, s.instance.EipAddress.IpAddress); len(addresses) > 0 {
-		receipt["publicIpAddress"] = addresses[0]
+func (s createdServer) addTo(receipt map[string]any, spec OpsServerSpec) {
+	if aliECSBandwidth(spec) > 0 {
+		if addresses := opsPublicAddresses(s.instance.PublicIpAddress.IpAddress, ""); len(addresses) > 0 {
+			receipt["publicIpAddress"] = addresses[0]
+		}
 	}
 	if at := releaseTime(s.instance.AutoReleaseTime); at != "" {
 		receipt["releaseAt"] = at
 	}
+}
+
+// systemDiskOnly refuses an image that brings data disks. They could not be
+// told apart from disks attached later, so no release could remove them.
+func (a aliyun) systemDiskOnly(ctx context.Context, cred *OpsCredential, region, image string) error {
+	var response struct {
+		Images struct {
+			Image []struct {
+				ImageID            string
+				DiskDeviceMappings struct{ DiskDeviceMapping []struct{ Type string } }
+			}
+		}
+	}
+	if err := a.rpc(ctx, cred, "ecs", region, "DescribeImages", url.Values{"ImageId": {image}}, &response); err != nil {
+		return err
+	}
+	found := response.Images.Image
+	if len(found) != 1 || found[0].ImageID != image || len(found[0].DiskDeviceMappings.DiskDeviceMapping) == 0 {
+		return ErrInput
+	}
+	for _, disk := range found[0].DiskDeviceMappings.DiskDeviceMapping {
+		if !strings.EqualFold(disk.Type, "system") {
+			return ErrInput
+		}
+	}
+	return nil
 }
 
 // readCreated reads a new server back. It is complete once its disks and its
@@ -140,64 +170,94 @@ func (a aliyun) readCreated(ctx context.Context, cred *OpsCredential, region, id
 }
 
 // reconcileCreated fills the receipt of a create found by its call tag.
-func (a aliyun) reconcileCreated(ctx context.Context, cred *OpsCredential, region, id, callID string, wantIP bool, receipt map[string]any) bool {
-	var groups []string
-	found, groupErr := a.describeSecurityGroups(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
-	for _, group := range found {
-		groups = append(groups, group.SecurityGroupId)
+func (a aliyun) reconcileCreated(ctx context.Context, cred *OpsCredential, region, callID string, spec OpsServerSpec, state *createState, receipt map[string]any) bool {
+	groups, groupErr := a.describeSecurityGroups(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
+	for _, group := range groups {
+		if group.createdByKite() {
+			state.add("security_group", group.SecurityGroupId)
+		}
 	}
-	slices.Sort(groups)
-	read, complete, err := a.readCreated(ctx, cred, region, id, wantIP, false)
-	read.addTo(receipt, groups)
+	read, complete, err := a.readCreated(ctx, cred, region, state.instanceID, wantsIP(spec), false)
+	state.addRead(spec, read)
+	read.addTo(receipt, spec)
 	return complete && err == nil && groupErr == nil
 }
 
-// alreadyReleased still releases a requested elastic IP, which outlives its server.
-func (a aliyun) alreadyReleased(ctx context.Context, cred *OpsCredential, in aliArgs, callID string) (json.RawMessage, error) {
-	if eip := reconcileTarget(ctx).ReleaseEIPID; in.ReleaseEIP != nil && *in.ReleaseEIP && eip != "" {
-		if err := a.releaseEIP(ctx, cred, in.Region, eip, in.InstanceID, callID); err != nil {
-			return nil, err
+// stayedMissing reads an instance that was not found twice more. A single empty
+// read can be a wrong or lagging answer.
+func (a aliyun) stayedMissing(ctx context.Context, cred *OpsCredential, in cloudArgs) (bool, error) {
+	reads := 1
+	err := aliWait(ctx, func(ctx context.Context) (bool, error) {
+		_, err := a.instance(ctx, cred, in)
+		if !errors.Is(err, ErrInstanceMissing) {
+			return true, err
 		}
+		reads++
+		return reads == 3, nil
+	})
+	return err == nil && reads == 3, err
+}
+
+// releaseRequestedEIP releases the elastic IP the preview froze, which outlives its server.
+func (a aliyun) releaseRequestedEIP(ctx context.Context, cred *OpsCredential, in aliArgs, callID string) error {
+	if eip := reconcileTarget(ctx).ReleaseEIPID; in.ReleaseEIP != nil && *in.ReleaseEIP && eip != "" {
+		return a.releaseEIP(ctx, cred, in.Region, eip, in.InstanceID, callID)
+	}
+	return nil
+}
+
+func (a aliyun) alreadyReleased(ctx context.Context, cred *OpsCredential, in aliArgs, callID string) (json.RawMessage, error) {
+	if err := a.releaseRequestedEIP(ctx, cred, in, callID); err != nil {
+		return nil, err
 	}
 	return json.Marshal(map[string]any{"instanceId": in.InstanceID, "alreadyReleased": true})
 }
 
+// errPriceUnknown refuses a quote the host could not set a spending limit from.
+var errPriceUnknown = &UpstreamError{Status: http.StatusConflict, VendorCode: "server_billing_unknown"}
+
 // maxPerHour is the most the instance can cost per hour under this request.
+// Nil means a price it depends on is missing or zero.
 func maxPerHour(spec OpsServerSpec, prices OpsServerPrices) *Money {
 	most := prices.ComputePerHour
 	if spec.Spot != nil {
+		regular := positivePrice(prices.onDemandCompute)
+		if regular == nil || regular.Sign() == 0 {
+			return nil
+		}
 		most = prices.onDemandCompute
-		if limit := positivePrice(spec.Spot.PriceLimit); limit != nil {
-			if regular := positivePrice(most); regular == nil || limit.Cmp(regular) < 0 {
-				most = spec.Spot.PriceLimit
-			}
+		if limit := positivePrice(spec.Spot.PriceLimit); limit != nil && limit.Cmp(regular) < 0 {
+			most = spec.Spot.PriceLimit
 		}
 	}
-	return ceilMinor(most, prices.Currency)
+	if money := ceilMinor(most, prices.Currency); money != nil && money.AmountMinor > 0 {
+		return money
+	}
+	return nil
 }
 
-// traffic is the price of outbound traffic. Nil means it is not known.
+// traffic is the price of outbound traffic. It is zero only without a public IP.
 func (a aliyun) traffic(ctx context.Context, cred *OpsCredential, spec OpsServerSpec, prices OpsServerPrices) (*OpsTraffic, error) {
-	unit, bandwidth := prices.EIPTrafficPerGB, spec.BandwidthMbps
+	unit := prices.EIPTrafficPerGB
 	switch spec.PublicIP {
 	case "none":
-		unit, bandwidth = "0", 0
+		return &OpsTraffic{UnitPerGB: Money{Currency: prices.Currency}}, nil
 	case "ephemeral":
 		var quote struct{ PriceInfo struct{ Price aliECSPrice } }
 		if err := a.rpc(ctx, cred, "ecs", spec.Region, "DescribePrice", url.Values{"ResourceType": {"bandwidth"},
-			"InternetChargeType": {"PayByTraffic"}, "InternetMaxBandwidthOut": {strconv.Itoa(bandwidth)}}, &quote); err != nil {
+			"InternetChargeType": {"PayByTraffic"}, "InternetMaxBandwidthOut": {strconv.Itoa(spec.BandwidthMbps)}}, &quote); err != nil {
 			return nil, err
 		}
-		unit = quote.PriceInfo.Price.TradePrice
 		if quote.PriceInfo.Price.Currency != prices.Currency {
-			return nil, nil
+			return nil, errPriceUnknown
 		}
+		unit = quote.PriceInfo.Price.TradePrice
 	}
 	money := ceilMinor(unit, prices.Currency)
-	if money == nil {
-		return nil, nil
+	if money == nil || money.AmountMinor <= 0 {
+		return nil, errPriceUnknown
 	}
-	return &OpsTraffic{UnitPerGB: *money, BandwidthMbps: bandwidth}, nil
+	return &OpsTraffic{UnitPerGB: *money, BandwidthMbps: spec.BandwidthMbps}, nil
 }
 
 // ceilMinor rounds up, so a spending limit is never computed from less than the price.

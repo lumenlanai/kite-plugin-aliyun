@@ -488,6 +488,11 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 		}
 		spec.Image = images.Images.Image[0].ImageId
 	}
+	if in.AutoReleaseAt != nil && !start {
+		if err := a.systemDiskOnly(ctx, cred, spec.Region, spec.Image); err != nil {
+			return nil, err
+		}
+	}
 	var rate *float64
 	if spec.Spot != nil {
 		var err error
@@ -552,6 +557,9 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	cost := &OpsQuote{Unit: *unit, Per: "hour", MonthlyEstimate: estimate}
 	if in.AutoReleaseAt != nil && !start {
 		cost.MaxPerHour, cost.VendorTime = maxPerHour(spec, prices), vendorTime
+		if disk := positivePrice(prices.DiskPerHour); cost.MaxPerHour == nil || disk == nil || disk.Sign() == 0 {
+			return nil, errPriceUnknown
+		}
 		if cost.Traffic, err = a.traffic(ctx, cred, spec, prices); err != nil {
 			return nil, err
 		}
