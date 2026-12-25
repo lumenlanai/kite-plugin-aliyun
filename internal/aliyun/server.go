@@ -101,6 +101,9 @@ type invocationPreview struct {
 	ReleaseEIPID string          `json:"releaseEipId"`
 	Region       string          `json:"region"` // of a release preview
 	DeleteGroups []string        `json:"deleteGroups"`
+	Deletes      []struct {
+		ID string `json:"id"`
+	} `json:"deletes"`
 }
 
 func (c aliyun) invoke(ctx context.Context, call server.Call, reconcilable map[string]bool, timeout time.Duration) (json.RawMessage, error) {
@@ -225,7 +228,11 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 		}
 		ctx = WithAliyunEffect(ctx, canonical)
 	}
-	return WithReconcileTarget(ctx, ReconcileTarget{ReleaseEIPID: preview.ReleaseEIPID, Region: preview.Region}), preview, nil
+	target := ReconcileTarget{ReleaseEIPID: preview.ReleaseEIPID, Region: preview.Region}
+	for _, item := range preview.Deletes {
+		target.Deletes = append(target.Deletes, item.ID)
+	}
+	return WithReconcileTarget(ctx, target), preview, nil
 }
 
 type operationCode string

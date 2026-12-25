@@ -206,8 +206,17 @@ func TestAliyunAutoRelease(t *testing.T) {
 	}
 	diskFails, pending = false, true // still bound to the address, not yet running
 	original["preview"] = eipQuote
-	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, original)), `{"kind":"ip","id":"eip-1"}`)
-	eipBound, pending = false, false
+	// The system disk is named too; an unreadable disk does not hide the rest.
+	for _, failing := range []bool{false, true} {
+		diskFails = failing
+		outcome := requireResult(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, original))
+		contains(t, outcome, `{"kind":"server","id":"i-1"}`)
+		contains(t, outcome, `{"kind":"ip","id":"eip-1"}`)
+		if strings.Contains(string(outcome), `{"kind":"disk","id":"d-1"}`) == failing {
+			t.Errorf("disk read failing=%v: %s", failing, outcome)
+		}
+	}
+	diskFails, eipBound, pending = false, false, false
 	contains(t, requireResult(t, callTool(t, plugin, "reconcile", "", "oc_auto", nil, original)), `{"kind":"ip","id":"eip-1"}`)
 
 	// A quote missing a price or naming an image with data disks is refused.
@@ -262,6 +271,13 @@ func TestAliyunAutoRelease(t *testing.T) {
 		t.Fatalf("release requests = %d, want 3", deletes)
 	}
 	released = false
+	// A disk attached since the preview would go with the server.
+	override = map[string]string{"DescribeDisks": `{"Disks":{"Disk":[{"DiskId":"d-late","Type":"data","DeleteWithInstance":true}]}}`}
+	requireCode(t, callTool(t, plugin, "release_server", target, "oc_release", preview, nil), "ops_preview_stale")
+	override = nil
+	if deletes != 3 {
+		t.Fatalf("release requests = %d, want 3", deletes)
+	}
 	release := map[string]any{"callId": "oc_release", "tool": "release_server", "status": "unknown", "preview": preview,
 		"arguments": map[string]any{"region": "cn-hangzhou", "instanceId": "i-1"}}
 	for _, tc := range []struct {
@@ -280,7 +296,9 @@ func TestAliyunAutoRelease(t *testing.T) {
 		{servers: none, addresses: `{"TotalCount":1,"EipAddresses":{"EipAddress":[{"AllocationId":"eip-1"}]}}`,
 			want: `{"status":"unknown","result":{"created":[{"kind":"ip","id":"eip-1"}]}}`},
 		{servers: `{"Instances":{"Instance":[{"InstanceId":"i-1"},{"InstanceId":"i-2"}]}}`,
-			want: `{"status":"unknown","result":{"created":[{"kind":"server","id":"i-1"},{"kind":"server","id":"i-2"}]}}`},
+			want: `{"status":"unknown","result":{"created":[{"kind":"server","id":"i-1"},{"kind":"disk","id":"d-1"},{"kind":"server","id":"i-2"}]}}`},
+		{servers: `{"Instances":{"Instance":[{"InstanceId":"i-1"},{"InstanceId":"i-2"}]}}`, addresses: failed,
+			want: `{"status":"unknown","result":{"created":[{"kind":"server","id":"i-1"},{"kind":"disk","id":"d-1"},{"kind":"server","id":"i-2"}]}}`},
 		{servers: failed},
 		{servers: none, addresses: failed},
 		{servers: `{}`},

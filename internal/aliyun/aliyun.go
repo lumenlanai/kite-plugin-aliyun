@@ -130,6 +130,9 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		if err != nil {
 			return nil, err
 		}
+		if err := a.withinPreview(ctx, cred, in, instance, disks); err != nil {
+			return nil, err
+		}
 		if in.DeleteDisks != nil && !missing {
 			for _, disk := range disks {
 				if disk.Type == "system" && disk.DeleteWithInstance != *in.DeleteDisks {
@@ -241,11 +244,10 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			}
 			state := &createState{instanceID: id}
 			state.add("server", id)
-			// An unsettled create with a release time still reports what is known.
-			unsettled := func(err error) (Outcome, error) {
-				if !target.AutoRelease {
-					return Outcome{Status: "unknown"}, err
-				}
+			// An unsettled create still reports what is known, so that it can be
+			// released. An error would drop it; a later reconciliation adds the rest.
+			unsettled := func() (Outcome, error) {
+				a.addSystemDisk(ctx, cred, region, id, state)
 				receipt["created"] = state.created
 				result, _ := json.Marshal(receipt)
 				return Outcome{Status: "unknown", Result: result}, nil
@@ -253,32 +255,32 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			if target.NeedsEIP {
 				if quote == nil || found.Instances.Instance[0].Status != "Running" {
 					// The create may have allocated its address already.
-					held, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
+					held, _ := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
 					for _, address := range held {
 						state.add("ip", address.AllocationId)
 					}
-					return unsettled(err)
+					return unsettled()
 				}
 				address, err := a.allocateEIP(ctx, cred, spec, callID)
 				if err != nil {
-					return unsettled(err)
+					return unsettled()
 				}
 				allocation := address.AllocationId
 				state.add("ip", allocation)
 				if address.InstanceId == "" && address.Status == "Available" {
 					address, err = a.bindEIP(ctx, cred, region, allocation, id, callID)
 					if err != nil {
-						return unsettled(err)
+						return unsettled()
 					}
 				}
 				if address.InstanceId != id || address.Status != "InUse" || address.IpAddress == "" {
-					return unsettled(nil)
+					return unsettled()
 				}
 				receipt["eipId"], receipt["publicIpAddress"] = address.AllocationId, address.IpAddress
 			}
 			if target.AutoRelease {
 				if !a.reconcileCreated(ctx, cred, region, callID, spec, state, receipt) {
-					return unsettled(nil)
+					return unsettled()
 				}
 				receipt["created"] = state.created
 			}
@@ -287,13 +289,15 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 		}
 		for _, instance := range found.Instances.Instance {
 			held.add("server", instance.InstanceID)
+			a.addSystemDisk(ctx, cred, region, instance.InstanceID, &held)
 		}
 		// An elastic IP outlives its server and is still billed.
 		addresses, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
 		if err == nil && addresses == nil {
 			err = errUncertainOutcome
 		}
-		if err != nil {
+		// Servers already found are still reported.
+		if err != nil && len(found.Instances.Instance) == 0 {
 			return Outcome{Status: "unknown"}, err
 		}
 		for _, address := range addresses {
