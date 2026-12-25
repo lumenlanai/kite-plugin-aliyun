@@ -247,7 +247,6 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 			// An unsettled create still reports what is known, so that it can be
 			// released. An error would drop it; a later reconciliation adds the rest.
 			unsettled := func() (Outcome, error) {
-				a.addSystemDisk(ctx, cred, region, id, state)
 				receipt["created"] = state.created
 				result, _ := json.Marshal(receipt)
 				return Outcome{Status: "unknown", Result: result}, nil
@@ -289,7 +288,6 @@ func (a aliyun) Reconcile(ctx context.Context, cred *OpsCredential, tool, callID
 		}
 		for _, instance := range found.Instances.Instance {
 			held.add("server", instance.InstanceID)
-			a.addSystemDisk(ctx, cred, region, instance.InstanceID, &held)
 		}
 		// An elastic IP outlives its server and is still billed.
 		addresses, err := a.eips(ctx, cred, region, url.Values{"Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}})
