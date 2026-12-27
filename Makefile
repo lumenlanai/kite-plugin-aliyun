@@ -20,6 +20,7 @@ package:
 		bundle="$$staging/$$platform"; \
 		mkdir -p "$$bundle"; \
 		cp plugin.json mcp.json LICENSE "$$bundle/"; \
+		cp -R skills "$$bundle/"; \
 		if [ -d assets ]; then cp -R assets "$$bundle/"; fi; \
 		if [ "$$platform" != any ]; then \
 			os=$${platform%-*}; arch=$${platform#*-}; \
