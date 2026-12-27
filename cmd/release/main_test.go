@@ -1,11 +1,14 @@
 package main
 
 import (
+	"archive/zip"
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -77,5 +80,47 @@ func TestBuild(t *testing.T) {
 	t.Setenv("RELEASE_TAG", "v2.0.0")
 	if err := run([]string{"build", "-dist", dist}); err == nil || !strings.Contains(err.Error(), "does not match") {
 		t.Fatalf("mismatched tag was accepted: %v", err)
+	}
+}
+
+// Kite refuses a protocol 1.3 package with tools that has no skills/<name>/SKILL.md.
+func TestPackagesCarryTheGuide(t *testing.T) {
+	raw, err := os.ReadFile("../../plugin.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest struct{ Name, Version string }
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	// The real package recipe, with its output elsewhere and no compiling.
+	out := t.TempDir()
+	if output, err := exec.Command("make", "-C", "../..", "package", "CURDIR="+out, "GO=true").CombinedOutput(); err != nil {
+		t.Fatalf("make package: %v\n%s", err, output)
+	}
+	guide := "skills/" + manifest.Name + "/SKILL.md"
+	for _, platform := range []string{"any", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"} {
+		archive, err := zip.OpenReader(filepath.Join(out, "dist", manifest.Name+"-"+manifest.Version+"-"+platform+".zip"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer archive.Close()
+		file, err := archive.Open(guide)
+		if err != nil {
+			t.Fatalf("%s: package has no %s: %v", platform, guide, err)
+		}
+		body, err := io.ReadAll(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.HasPrefix(string(body), "---\nname: "+manifest.Name+"\ndescription: ") {
+			t.Fatalf("%s: %s must be named after the plugin", platform, guide)
+		}
+	}
+	// make reads these, not this process: open them so a cached result notices a change.
+	for _, input := range []string{"../../Makefile", "../../" + guide} {
+		if _, err := os.ReadFile(input); err != nil {
+			t.Fatal(err)
+		}
 	}
 }
