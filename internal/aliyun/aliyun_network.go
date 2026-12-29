@@ -7,7 +7,6 @@ import (
 	"net/url"
 	"slices"
 	"strings"
-	"time"
 )
 
 type aliSecurityGroup struct {
@@ -147,7 +146,7 @@ func (a aliyun) reusableGroup(ctx context.Context, cred *OpsCredential, region, 
 				}
 			}
 		}
-		query := url.Values{"SecurityGroupId": {group.SecurityGroupId}, "Direction": {"ingress"}, "MaxResults": {"100"}}
+		query := url.Values{"SecurityGroupId": {group.SecurityGroupId}, "Direction": {"all"}, "MaxResults": {"100"}}
 		if err := a.rpc(ctx, cred, "ecs", region, "DescribeSecurityGroupAttribute", query, &result); err != nil {
 			return "", err
 		}
@@ -186,50 +185,4 @@ func (a aliyun) resolveStartRegion(ctx context.Context, cred *OpsCredential, in 
 		}
 	}
 	return ErrInstanceMissing
-}
-
-// waitVPC waits for a VPC to leave its asynchronous Creating/Pending state.
-func (a aliyun) waitVPC(ctx context.Context, cred *OpsCredential, region, id string) error {
-	return aliWaitFor(ctx, 10*time.Second, 500*time.Millisecond, func(attempt context.Context) (bool, error) {
-		var result struct {
-			Vpcs struct {
-				Vpc []struct{ VpcId, Status string }
-			}
-		}
-		if err := a.rpc(attempt, cred, "vpc", region, "DescribeVpcs", url.Values{"VpcId": {id}}, &result); err != nil {
-			if cleanupGone(err) {
-				return false, nil
-			}
-			return false, err
-		}
-		for _, vpc := range result.Vpcs.Vpc {
-			if vpc.VpcId == id {
-				return strings.EqualFold(vpc.Status, "Available"), nil
-			}
-		}
-		return false, nil
-	})
-}
-
-// waitVSwitch waits for a VSwitch to leave its asynchronous Pending state.
-func (a aliyun) waitVSwitch(ctx context.Context, cred *OpsCredential, region, id string) error {
-	return aliWaitFor(ctx, 10*time.Second, 500*time.Millisecond, func(attempt context.Context) (bool, error) {
-		var result struct {
-			VSwitches struct {
-				VSwitch []struct{ VSwitchId, Status string }
-			}
-		}
-		if err := a.rpc(attempt, cred, "vpc", region, "DescribeVSwitches", url.Values{"VSwitchId": {id}}, &result); err != nil {
-			if cleanupGone(err) {
-				return false, nil
-			}
-			return false, err
-		}
-		for _, subnet := range result.VSwitches.VSwitch {
-			if subnet.VSwitchId == id {
-				return strings.EqualFold(subnet.Status, "Available"), nil
-			}
-		}
-		return false, nil
-	})
 }

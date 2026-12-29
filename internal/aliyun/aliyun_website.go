@@ -3,14 +3,12 @@ package aliyun
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
 	"strings"
-	"time"
 )
 
 type aliWebsiteRule struct {
@@ -71,7 +69,7 @@ func (a aliyun) websiteGroupRules(ctx context.Context, cred *OpsCredential, regi
 		Permissions                  struct{ Permission []aliWebsitePermission }
 	}
 	if err := a.rpc(ctx, cred, "ecs", region, "DescribeSecurityGroupAttribute",
-		url.Values{"SecurityGroupId": {group}, "Direction": {"ingress"}, "MaxResults": {"100"}}, &out); err != nil {
+		url.Values{"SecurityGroupId": {group}, "Direction": {"all"}, "MaxResults": {"100"}}, &out); err != nil {
 		return nil, err
 	}
 	if out.NextToken != "" || !strings.EqualFold(out.InnerAccessPolicy, "Drop") {
@@ -134,9 +132,7 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 		}
 	}()
 	var vpcs struct {
-		Vpcs struct {
-			Vpc []struct{ VpcId, Status string }
-		}
+		Vpcs       struct{ Vpc []struct{ VpcId string } }
 		TotalCount int
 	}
 	params := aliProfileTags("")
@@ -147,32 +143,26 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 	if len(vpcs.Vpcs.Vpc) > 1 || vpcs.TotalCount > 1 {
 		return network, ErrAliyunPreviewStale
 	}
-	vpcStatus := ""
 	if len(vpcs.Vpcs.Vpc) == 1 {
-		network.VpcID, vpcStatus = vpcs.Vpcs.Vpc[0].VpcId, vpcs.Vpcs.Vpc[0].Status
+		network.VpcID = vpcs.Vpcs.Vpc[0].VpcId
 	} else {
 		var vpc struct{ VpcId string }
 		params := aliProfileTags(callID)
 		params.Set("VpcName", "kite-servers-cf-https")
 		params.Set("CidrBlock", "192.168.0.0/16")
-		params.Set("ClientToken", clientToken(callID, "vpc"))
+		params.Set("ClientToken", callID)
 		if err := a.rpc(ctx, cred, "vpc", spec.Region, "CreateVpc", params, &vpc); err != nil {
 			return network, err
 		}
 		network.VpcID, network.CreatedVpc = vpc.VpcId, true
 	}
 	if network.VpcID == "" {
-		return network, atStage("CreateVpc", errBadReply)
-	}
-	if network.CreatedVpc || vpcStatus != "" && !strings.EqualFold(vpcStatus, "Available") {
-		if err := a.waitVPC(ctx, cred, spec.Region, network.VpcID); err != nil {
-			return network, atStage("CreateVpc", err)
-		}
+		return network, errBadReply
 	}
 	var switches struct {
 		TotalCount int
 		VSwitches  struct {
-			VSwitch []struct{ VSwitchId, ZoneId, CidrBlock, Status string }
+			VSwitch []struct{ VSwitchId, ZoneId, CidrBlock string }
 		}
 	}
 	params = aliProfileTags("")
@@ -185,14 +175,13 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 		return network, errBadReply
 	}
 	used := make(map[string]bool)
-	swStatus := ""
 	for _, subnet := range switches.VSwitches.VSwitch {
 		used[subnet.CidrBlock] = true
 		if subnet.ZoneId == spec.Zone {
 			if network.SubnetID != "" {
 				return network, ErrAliyunPreviewStale
 			}
-			network.SubnetID, swStatus = subnet.VSwitchId, subnet.Status
+			network.SubnetID = subnet.VSwitchId
 		}
 	}
 	if network.SubnetID == "" {
@@ -211,19 +200,14 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 			return network, errBadReply
 		}
 		params.Set("VSwitchName", "kite-servers-cf-https")
-		params.Set("ClientToken", clientToken(callID, "vswitch"))
+		params.Set("ClientToken", callID)
 		if err := a.rpc(ctx, cred, "vpc", spec.Region, "CreateVSwitch", params, &subnet); err != nil {
 			return network, err
 		}
-		network.SubnetID, network.CreatedSubnet, swStatus = subnet.VSwitchId, true, ""
+		network.SubnetID, network.CreatedSubnet = subnet.VSwitchId, true
 	}
 	if network.SubnetID == "" {
-		return network, atStage("CreateVSwitch", errBadReply)
-	}
-	if network.CreatedSubnet || swStatus != "" && !strings.EqualFold(swStatus, "Available") {
-		if err := a.waitVSwitch(ctx, cred, spec.Region, network.SubnetID); err != nil {
-			return network, atStage("CreateVSwitch", err)
-		}
+		return network, errBadReply
 	}
 	want := aliWebsiteRules(ssh, spec.Cloudflare.IPv4)
 	params = aliProfileTags("")
@@ -253,37 +237,27 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 	params = aliProfileTags(callID)
 	params.Set("VpcId", network.VpcID)
 	params.Set("SecurityGroupName", "kite-servers-cf-https")
-	params.Set("ClientToken", clientToken(callID, "security-group"))
+	params.Set("ClientToken", callID)
 	if err := a.rpc(ctx, cred, "ecs", spec.Region, "CreateSecurityGroup", params, &group); err != nil {
 		return network, err
 	}
 	network.SecurityGroupID, network.CreatedGroup = group.SecurityGroupId, true
 	if network.SecurityGroupID == "" {
-		return network, atStage("CreateSecurityGroup", errBadReply)
+		return network, errBadReply
 	}
 	if err := a.rpc(ctx, cred, "ecs", spec.Region, "ModifySecurityGroupPolicy",
-		url.Values{"SecurityGroupId": {group.SecurityGroupId}, "InnerAccessPolicy": {"Drop"}, "ClientToken": {clientToken(callID, "security-group-policy")}}, nil); err != nil {
+		url.Values{"SecurityGroupId": {group.SecurityGroupId}, "InnerAccessPolicy": {"Drop"}, "ClientToken": {callID}}, nil); err != nil {
 		return network, err
 	}
 	if err := a.writeWebsiteRules(ctx, cred, spec.Region, group.SecurityGroupId, "AuthorizeSecurityGroup", want); err != nil {
 		return network, err
 	}
-	// The rule readback can lag behind AuthorizeSecurityGroup; wait for it to settle.
-	err = aliWaitFor(ctx, 10*time.Second, 500*time.Millisecond, func(attempt context.Context) (bool, error) {
-		got, err := a.websiteGroupRules(attempt, cred, spec.Region, group.SecurityGroupId)
-		if errors.Is(err, ErrAliyunPreviewStale) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		return slices.Equal(got, want), nil
-	})
+	got, err := a.websiteGroupRules(ctx, cred, spec.Region, group.SecurityGroupId)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
-			return network, ErrAliyunPreviewStale
-		}
 		return network, err
+	}
+	if !slices.Equal(got, want) {
+		return network, ErrAliyunPreviewStale
 	}
 	return network, nil
 }

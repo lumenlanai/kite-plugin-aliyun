@@ -4,9 +4,7 @@ import (
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -160,7 +158,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		params.Set("InstanceId.1", in.InstanceID)
 		params.Set("Force", "true")
 		params.Set("ForceStop", "false")
-		params.Set("ClientToken", clientToken(callID, "delete-instances"))
+		params.Set("ClientToken", callID)
 		result, err := a.rpcRaw(ctx, cred, "ecs", in.Region, "DeleteInstances", params)
 		var vendor *UpstreamError
 		if errors.As(err, &vendor) && (vendor.VendorCode == "InvalidInstanceId.NotFound" || vendor.VendorCode == "InvalidInstanceIds.NotFound") {
@@ -371,30 +369,14 @@ func (a aliyun) rpcRaw(ctx context.Context, cred *OpsCredential, product, region
 	}
 	if json.Unmarshal(raw, &envelope) != nil {
 		if status < 200 || status >= 300 {
-			return nil, &UpstreamError{Status: status, Stage: action}
+			return nil, &UpstreamError{Status: status}
 		}
 		return nil, errUncertainOutcome
 	}
 	if status < 200 || status >= 300 || envelope.Success != nil && !*envelope.Success {
-		return nil, &UpstreamError{Status: status, VendorCode: envelope.Code, Reason: envelope.Message, Stage: action}
+		return nil, &UpstreamError{Status: status, VendorCode: envelope.Code, Reason: envelope.Message}
 	}
 	return raw, nil
-}
-
-// clientToken derives one idempotency token per API action. Reusing a single
-// ClientToken across different actions or parameters makes Alibaba Cloud
-// reject the request with IdempotentParameterMismatch. The token stays stable
-// for retries of the same call and action.
-func clientToken(callID, step string) string {
-	if callID == "" || step == "" {
-		return callID
-	}
-	token := callID + "-" + step
-	if len(token) <= 64 {
-		return token
-	}
-	sum := sha256.Sum256([]byte(token))
-	return hex.EncodeToString(sum[:])
 }
 
 func signRPC(parameters url.Values, secret []byte) string {
@@ -774,7 +756,7 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 	}()
 	var switches struct {
 		VSwitches struct {
-			VSwitch []struct{ VSwitchId, VpcId, ZoneId, Status string }
+			VSwitch []struct{ VSwitchId, VpcId, ZoneId string }
 		}
 	}
 	params := url.Values{"IsDefault": {"true"}, "PageSize": {"50"}}
@@ -787,37 +769,20 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 	if len(switches.VSwitches.VSwitch) > 0 {
 		subnet := switches.VSwitches.VSwitch[0]
 		network.SubnetID, network.VpcID, network.Zone = subnet.VSwitchId, subnet.VpcId, subnet.ZoneId
-		if subnet.Status != "" && !strings.EqualFold(subnet.Status, "Available") {
-			if err := a.waitVSwitch(ctx, cred, in.Region, subnet.VSwitchId); err != nil {
-				return network, atStage("DescribeVSwitches", err)
-			}
-		}
 	} else {
 		if in.Zone == "" {
 			return network, ErrInput
 		}
 		var vpc struct{ VpcId string }
-		if err := a.rpc(ctx, cred, "vpc", in.Region, "CreateVpc", url.Values{"VpcName": {"kite-servers"}, "CidrBlock": {"192.168.0.0/16"}, "ClientToken": {clientToken(callID, "vpc")}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &vpc); err != nil {
+		if err := a.rpc(ctx, cred, "vpc", in.Region, "CreateVpc", url.Values{"VpcName": {"kite-servers"}, "CidrBlock": {"192.168.0.0/16"}, "ClientToken": {callID}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &vpc); err != nil {
 			return network, err
 		}
 		network.VpcID, network.CreatedVpc = vpc.VpcId, true
-		if network.VpcID == "" {
-			return network, atStage("CreateVpc", errBadReply)
-		}
-		if err := a.waitVPC(ctx, cred, in.Region, network.VpcID); err != nil {
-			return network, atStage("CreateVpc", err)
-		}
 		var subnet struct{ VSwitchId string }
-		if err := a.rpc(ctx, cred, "vpc", in.Region, "CreateVSwitch", url.Values{"VpcId": {network.VpcID}, "ZoneId": {in.Zone}, "CidrBlock": {"192.168.0.0/24"}, "VSwitchName": {"kite-servers"}, "ClientToken": {clientToken(callID, "vswitch")}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &subnet); err != nil {
+		if err := a.rpc(ctx, cred, "vpc", in.Region, "CreateVSwitch", url.Values{"VpcId": {network.VpcID}, "ZoneId": {in.Zone}, "CidrBlock": {"192.168.0.0/24"}, "VSwitchName": {"kite-servers"}, "ClientToken": {callID}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &subnet); err != nil {
 			return network, err
 		}
 		network.SubnetID, network.Zone, network.CreatedSubnet = subnet.VSwitchId, in.Zone, true
-		if network.SubnetID == "" {
-			return network, atStage("CreateVSwitch", errBadReply)
-		}
-		if err := a.waitVSwitch(ctx, cred, in.Region, network.SubnetID); err != nil {
-			return network, atStage("CreateVSwitch", err)
-		}
 	}
 	reused, err := a.reusableGroup(ctx, cred, in.Region, network.VpcID, in.SSHCIDRs)
 	if err != nil {
@@ -828,13 +793,10 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 		return network, nil
 	}
 	var group struct{ SecurityGroupId string }
-	if err := a.rpc(ctx, cred, "ecs", in.Region, "CreateSecurityGroup", url.Values{"VpcId": {network.VpcID}, "SecurityGroupName": {"kite-servers"}, "ClientToken": {clientToken(callID, "security-group")}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &group); err != nil {
+	if err := a.rpc(ctx, cred, "ecs", in.Region, "CreateSecurityGroup", url.Values{"VpcId": {network.VpcID}, "SecurityGroupName": {"kite-servers"}, "ClientToken": {callID}, "Tag.1.Key": {"kite-managed"}, "Tag.1.Value": {"1"}, "Tag.2.Key": {"kite-call"}, "Tag.2.Value": {callID}}, &group); err != nil {
 		return network, err
 	}
 	network.SecurityGroupID, network.CreatedGroup = group.SecurityGroupId, true
-	if network.SecurityGroupID == "" {
-		return network, atStage("CreateSecurityGroup", errBadReply)
-	}
 	permissions := url.Values{"SecurityGroupId": {group.SecurityGroupId}}
 	for i, cidr := range in.SSHCIDRs {
 		key := "Permissions." + strconv.Itoa(i+1) + "."
@@ -846,136 +808,16 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 }
 
 func (a aliyun) cleanupNetwork(ctx context.Context, cred *OpsCredential, region string, network cloudNetwork) {
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	if network.CreatedGroup && network.SecurityGroupID != "" {
-		a.cleanupSecurityGroup(ctx, cred, region, network.SecurityGroupID)
+	if network.CreatedGroup {
+		_ = a.rpc(ctx, cred, "ecs", region, "DeleteSecurityGroup", url.Values{"SecurityGroupId": {network.SecurityGroupID}}, nil)
 	}
-	if network.CreatedSubnet && network.SubnetID != "" {
-		a.cleanupVSwitch(ctx, cred, region, network.SubnetID)
+	if network.CreatedSubnet {
+		_ = a.rpc(ctx, cred, "vpc", region, "DeleteVSwitch", url.Values{"VSwitchId": {network.SubnetID}}, nil)
 	}
-	if network.CreatedVpc && network.VpcID != "" {
-		a.cleanupVPC(ctx, cred, region, network.VpcID)
-	}
-}
-
-func sleepCtx(ctx context.Context, delay time.Duration) bool {
-	timer := time.NewTimer(delay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func cleanupGone(err error) bool {
-	var upstream *UpstreamError
-	if !errors.As(err, &upstream) {
-		return false
-	}
-	return strings.Contains(upstream.VendorCode, "NotFound") || upstream.VendorCode == "IncorrectVSwitchId"
-}
-
-func cleanupRetryable(err error) bool {
-	var upstream *UpstreamError
-	if !errors.As(err, &upstream) {
-		return false
-	}
-	if upstream.Status >= 500 || upstream.Status == 408 || upstream.Status == 409 || upstream.Status == 429 {
-		return true
-	}
-	for _, marker := range []string{
-		"IncorrectVpcStatus", "IncorrectVSwitchStatus", "IncorrectStatus", "DependencyViolation",
-		"TaskConflict", "ServiceBusy", "SystemBusy", "ConcurrentOperation", "Processing", "TOKEN_PROCESSING", "Throttling",
-	} {
-		if strings.Contains(upstream.VendorCode, marker) {
-			return true
-		}
-	}
-	return false
-}
-
-func (a aliyun) cleanupSecurityGroup(ctx context.Context, cred *OpsCredential, region, id string) {
-	for ctx.Err() == nil {
-		err := a.rpc(ctx, cred, "ecs", region, "DeleteSecurityGroup", url.Values{"SecurityGroupId": {id}}, nil)
-		if err == nil || cleanupGone(err) {
-			return
-		}
-		if !cleanupRetryable(err) || !sleepCtx(ctx, 500*time.Millisecond) {
-			return
-		}
-	}
-}
-
-func (a aliyun) cleanupVSwitch(ctx context.Context, cred *OpsCredential, region, id string) {
-	for ctx.Err() == nil {
-		err := a.rpc(ctx, cred, "vpc", region, "DeleteVSwitch", url.Values{"VSwitchId": {id}}, nil)
-		if err == nil || cleanupGone(err) {
-			break
-		}
-		if !cleanupRetryable(err) || !sleepCtx(ctx, 500*time.Millisecond) {
-			return
-		}
-	}
-	for ctx.Err() == nil {
-		var result struct {
-			VSwitches struct{ VSwitch []struct{ VSwitchId string } }
-		}
-		err := a.rpc(ctx, cred, "vpc", region, "DescribeVSwitches", url.Values{"VSwitchId": {id}}, &result)
-		if cleanupGone(err) {
-			return
-		}
-		if err == nil {
-			found := false
-			for _, subnet := range result.VSwitches.VSwitch {
-				found = found || subnet.VSwitchId == id
-			}
-			if !found {
-				return
-			}
-		} else if !cleanupRetryable(err) {
-			return
-		}
-		if !sleepCtx(ctx, 500*time.Millisecond) {
-			return
-		}
-	}
-}
-
-func (a aliyun) cleanupVPC(ctx context.Context, cred *OpsCredential, region, id string) {
-	for ctx.Err() == nil {
-		err := a.rpc(ctx, cred, "vpc", region, "DeleteVpc", url.Values{"VpcId": {id}}, nil)
-		if err == nil || cleanupGone(err) {
-			break
-		}
-		if !cleanupRetryable(err) || !sleepCtx(ctx, 500*time.Millisecond) {
-			return
-		}
-	}
-	for ctx.Err() == nil {
-		var result struct {
-			Vpcs struct{ Vpc []struct{ VpcId string } }
-		}
-		err := a.rpc(ctx, cred, "vpc", region, "DescribeVpcs", url.Values{"VpcId": {id}}, &result)
-		if cleanupGone(err) {
-			return
-		}
-		if err == nil {
-			found := false
-			for _, vpc := range result.Vpcs.Vpc {
-				found = found || vpc.VpcId == id
-			}
-			if !found {
-				return
-			}
-		} else if !cleanupRetryable(err) {
-			return
-		}
-		if !sleepCtx(ctx, 500*time.Millisecond) {
-			return
-		}
+	if network.CreatedVpc {
+		_ = a.rpc(ctx, cred, "vpc", region, "DeleteVpc", url.Values{"VpcId": {network.VpcID}}, nil)
 	}
 }
 
@@ -1047,9 +889,9 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 	a.state.mayExist = true // from here on a failure may leave a server behind
 	err = a.rpc(ctx, cred, "ecs", spec.Region, "RunInstances", params, &response)
 	if err != nil {
-		rejected := definitelyRejected(err)
-		a.state.mayExist = !rejected
-		if rejected {
+		a.state.mayExist = !definitelyRejected(err)
+		var rejected *UpstreamError
+		if errors.As(err, &rejected) && rejected.Status < 500 {
 			a.cleanupNetwork(ctx, cred, spec.Region, network)
 		}
 		return nil, err
