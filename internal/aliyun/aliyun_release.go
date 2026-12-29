@@ -47,8 +47,58 @@ func (s *createState) failed(err error) server.Result {
 		}
 	}
 	body["code"] = string(code)
-	text, _ := json.Marshal(map[string]string{"type": "text", "text": "Tool execution failed: " + string(code) + detail})
+	stage, upstreamCode, upstreamMessage, upstreamStatus := errorDetails(err)
+	if stage != "" {
+		body["stage"] = stage
+	}
+	if upstreamCode != "" {
+		body["upstreamCode"] = upstreamCode
+	}
+	if upstreamMessage != "" {
+		body["upstreamMessage"] = upstreamMessage
+	}
+	if upstreamStatus != 0 {
+		body["upstreamStatus"] = upstreamStatus
+	}
+	message := "Tool execution failed: " + string(code) + detail
+	if stage != "" || upstreamCode != "" {
+		message += " ("
+		if stage != "" {
+			message += stage
+		}
+		if stage != "" && upstreamCode != "" {
+			message += ": "
+		}
+		if upstreamCode != "" {
+			message += upstreamCode
+		}
+		message += ")"
+	}
+	if upstreamMessage != "" {
+		message += ": " + upstreamMessage
+	}
+	text, _ := json.Marshal(map[string]string{"type": "text", "text": message})
 	return server.Result{Content: []json.RawMessage{text}, StructuredContent: body, IsError: true}
+}
+
+func errorDetails(err error) (stage, code, message string, status int) {
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) {
+		code, message, status, stage = upstream.VendorCode, cleanMessage(upstream.Reason), upstream.Status, upstream.Stage
+	}
+	var staged *stageError
+	if errors.As(err, &staged) && stage == "" {
+		stage = staged.Stage
+	}
+	return
+}
+
+func cleanMessage(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if runes := []rune(value); len(runes) > 240 {
+		value = string(runes[:240]) + "…"
+	}
+	return value
 }
 
 // definitelyRejected reports a refusal that cannot have created anything. A

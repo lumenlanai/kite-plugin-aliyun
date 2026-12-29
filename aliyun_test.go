@@ -89,6 +89,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(fmt.Sprintf(`{"Data":{"Currency":"CNY","ModuleDetails":{"ModuleDetail":[{"ModuleCode":%q,"UnitPrice":0,"CostAfterDiscount":%s}]}},"Code":"Success","Success":true}`, module, cost))
 		case "DescribeVpcs":
+			if args.Get("VpcId") == "vpc-website" {
+				return response(`{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-website","Status":"Available"}]}}`)
+			}
 			return response(`{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
 		case "CreateVpc":
 			if args.Get("Tag.2.Value") != "cloudflare-https" || args.Get("Tag.3.Key") != "kite-call" {
@@ -96,6 +99,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(`{"VpcId":"vpc-website"}`)
 		case "DescribeVSwitches":
+			if args.Get("VSwitchId") == "vsw-website" {
+				return response(`{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-website","VpcId":"vpc-website","ZoneId":"us-west-1b","Status":"Available"}]}}`)
+			}
 			if args.Get("VpcId") == "vpc-readback" && args.Get("IsDefault") == "true" && args.Get("RegionId") == "us-west-1" {
 				return response(`{"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-readback","ZoneId":"us-west-1b"}]}}`)
 			}
@@ -129,6 +135,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			}
 			return response(`{"RequestId":"fixture"}`)
 		case "DescribeSecurityGroupAttribute":
+			if args.Get("Direction") != "ingress" {
+				return nil, fmt.Errorf("security group rules were read in direction %q", args.Get("Direction"))
+			}
 			groupReads++
 			return response(`{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
 		case "RunInstances":
@@ -444,5 +453,356 @@ func TestAliyunAccountAndDNS(t *testing.T) {
 			}
 			requireCode(t, callTool(t, plugin, "stop_server", `{"instanceId":"i-fixture","region":"us-west-1"}`, "oc_stop", nil, nil), tc.code)
 		})
+	}
+}
+
+const websiteCreatePreview = `{"serverQuote":{"spec":{"region":"us-west-1","zone":"us-west-1b","image":"ubuntu-fixture","instanceType":"ecs.e-c1m2.large","diskGiB":40,"bandwidthMbps":3,"spot":{"strategy":"SpotWithPriceLimit","priceLimit":0.12,"durationHours":0,"interruption":"Terminate"},"publicIp":"ephemeral","ingress":"cloudflare-https","metadataTokens":"required","systemDiskCategory":"cloud_essd_entry","tags":{"lumenlan":"core-env"},"cloudflare":{"ipv4":["173.245.48.0/20"],"etag":"fixture","sha256":"fixture"}},"prices":{"currency":"CNY","computePerHour":"0.0213","diskPerHour":"0.029","onDemandPerHour":"0.2654"}}}`
+
+// A website server create survives a VPC and VSwitch that start Pending, and
+// never sends one ClientToken for two different API actions.
+func TestAliyunCreateWaitsForNetworkAndUsesDistinctActionTokens(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	for _, reuse := range []bool{false, true} {
+		name := "new vpc"
+		if reuse {
+			name = "reused vpc"
+		}
+		t.Run(name, func(t *testing.T) {
+			var vpcPolls, switchPolls, groupReads int
+			var vpcCreated bool
+			tokens := map[string]string{}
+			plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+				response := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				if err := req.ParseForm(); err != nil {
+					return nil, err
+				}
+				form := req.PostForm
+				if token := form.Get("ClientToken"); token != "" {
+					if len(token) > 64 {
+						return nil, fmt.Errorf("client token longer than 64 characters: %d", len(token))
+					}
+					fingerprint := form.Get("Action") + " " + form.Encode()
+					if previous, ok := tokens[token]; ok && previous != fingerprint {
+						return response(http.StatusBadRequest, `{"Code":"IdempotentParameterMismatch","Message":"client token reused"}`)
+					}
+					tokens[token] = fingerprint
+				}
+				switch form.Get("Action") {
+				case "DescribeVpcs":
+					if form.Get("VpcId") == "vpc-fixture" {
+						vpcPolls++
+						status := "Pending"
+						if vpcPolls > 1 {
+							status = "Available"
+						}
+						return response(http.StatusOK, fmt.Sprintf(`{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-fixture","Status":%q}]}}`, status))
+					}
+					if reuse {
+						return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-fixture","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+				case "CreateVpc":
+					if reuse {
+						return nil, fmt.Errorf("reused VPC was created again")
+					}
+					vpcCreated = true
+					if form.Get("Tag.2.Value") != "cloudflare-https" {
+						return nil, fmt.Errorf("unexpected VPC create parameters")
+					}
+					return response(http.StatusOK, `{"VpcId":"vpc-fixture"}`)
+				case "DescribeVSwitches":
+					if form.Get("VSwitchId") == "vsw-fixture" {
+						switchPolls++
+						status := "Pending"
+						if switchPolls > 1 {
+							status = "Available"
+						}
+						return response(http.StatusOK, fmt.Sprintf(`{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-fixture","VpcId":"vpc-fixture","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":%q}]}}`, status))
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				case "CreateVSwitch":
+					if form.Get("ZoneId") != "us-west-1b" || form.Get("CidrBlock") != "192.168.0.0/24" {
+						return nil, fmt.Errorf("unexpected VSwitch create parameters")
+					}
+					return response(http.StatusOK, `{"VSwitchId":"vsw-fixture"}`)
+				case "DescribeSecurityGroups":
+					return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+				case "CreateSecurityGroup":
+					if form.Get("VpcId") != "vpc-fixture" || form.Get("SecurityGroupName") != "kite-servers-cf-https" {
+						return nil, fmt.Errorf("unexpected security group create")
+					}
+					return response(http.StatusOK, `{"SecurityGroupId":"sg-fixture"}`)
+				case "ModifySecurityGroupPolicy":
+					if form.Get("InnerAccessPolicy") != "Drop" {
+						return nil, fmt.Errorf("no internal isolation")
+					}
+					return response(http.StatusOK, `{}`)
+				case "AuthorizeSecurityGroup":
+					if form.Get("Permissions.1.PortRange") != "443/443" || form.Get("Permissions.1.SourceCidrIp") != "173.245.48.0/20" {
+						return nil, fmt.Errorf("unexpected website ingress")
+					}
+					return response(http.StatusOK, `{}`)
+				case "DescribeSecurityGroupAttribute":
+					if form.Get("Direction") != "ingress" {
+						return nil, fmt.Errorf("security group rules read in direction %q", form.Get("Direction"))
+					}
+					groupReads++
+					return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
+				case "RunInstances":
+					if form.Get("DryRun") == "true" {
+						return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+					}
+					if form.Get("VSwitchId") != "vsw-fixture" || form.Get("SecurityGroupId") != "sg-fixture" {
+						return nil, fmt.Errorf("instance started without the prepared network")
+					}
+					return response(http.StatusOK, `{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
+				}
+				return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+			})
+			requireResult(t, callTool(t, plugin, "create_server", args, "oc_network_fixture", json.RawMessage(websiteCreatePreview), nil))
+			if vpcCreated == reuse {
+				t.Fatalf("CreateVpc called=%v, reused=%v", vpcCreated, reuse)
+			}
+			if !reuse && vpcPolls < 2 {
+				t.Fatalf("VPC readiness polls = %d, want at least 2", vpcPolls)
+			}
+			if switchPolls < 2 {
+				t.Fatalf("VSwitch readiness polls = %d, want at least 2", switchPolls)
+			}
+			if groupReads == 0 {
+				t.Fatal("security group rules were not read back")
+			}
+		})
+	}
+}
+
+// A failed create waits for the resources it made to become deletable and
+// removes them in order, without deleting a VPC the call reused.
+func TestAliyunCreateFailureWaitsForCleanupAndKeepsReusedVPC(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	for _, reuse := range []bool{false, true} {
+		name := "created vpc"
+		if reuse {
+			name = "reused vpc"
+		}
+		t.Run(name, func(t *testing.T) {
+			var failed bool
+			var vpcPolls, switchGonePolls, vpcDeleteAttempts int
+			var vswitchWaitSeen bool
+			var deleteOrder []string
+			plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+				response := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				if err := req.ParseForm(); err != nil {
+					return nil, err
+				}
+				form := req.PostForm
+				switch form.Get("Action") {
+				case "DescribeVpcs":
+					vpcID := form.Get("VpcId")
+					if vpcID == "vpc-clean" {
+						if vpcDeleteAttempts > 0 {
+							return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+						}
+						vpcPolls++
+						status := "Pending"
+						if vpcPolls > 1 {
+							status = "Available"
+						}
+						return response(http.StatusOK, fmt.Sprintf(`{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-clean","Status":%q}]}}`, status))
+					}
+					if vpcID == "vpc-reused" {
+						if vpcDeleteAttempts > 0 {
+							return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+						}
+						return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-reused","Status":"Available"}]}}`)
+					}
+					if reuse {
+						return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-reused","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+				case "CreateVpc":
+					if reuse {
+						return nil, fmt.Errorf("reused VPC was created again")
+					}
+					return response(http.StatusOK, `{"VpcId":"vpc-clean"}`)
+				case "DescribeVSwitches":
+					if form.Get("VSwitchId") == "vsw-clean" {
+						if failed {
+							switchGonePolls++
+							if switchGonePolls == 1 {
+								return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-clean","Status":"Pending"}]}}`)
+							}
+							return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+						}
+						vswitchWaitSeen = true
+						return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-clean","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				case "CreateVSwitch":
+					return response(http.StatusOK, `{"VSwitchId":"vsw-clean"}`)
+				case "DescribeSecurityGroups":
+					return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+				case "CreateSecurityGroup":
+					return response(http.StatusOK, `{"SecurityGroupId":"sg-clean"}`)
+				case "ModifySecurityGroupPolicy":
+					return response(http.StatusOK, `{}`)
+				case "AuthorizeSecurityGroup":
+					failed = true
+					return response(http.StatusBadRequest, `{"Code":"InvalidParam.SourceCidrIp","Message":"bad rule"}`)
+				case "DeleteSecurityGroup":
+					deleteOrder = append(deleteOrder, "security_group")
+					return response(http.StatusOK, `{}`)
+				case "DeleteVSwitch":
+					deleteOrder = append(deleteOrder, "vswitch")
+					return response(http.StatusOK, `{}`)
+				case "DeleteVpc":
+					if len(deleteOrder) == 0 || deleteOrder[len(deleteOrder)-1] != "vpc" {
+						deleteOrder = append(deleteOrder, "vpc")
+					}
+					vpcDeleteAttempts++
+					if vpcDeleteAttempts == 1 {
+						return response(http.StatusBadRequest, `{"Code":"IncorrectVpcStatus","Message":"vpc still pending"}`)
+					}
+					return response(http.StatusOK, `{}`)
+				}
+				return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+			})
+			reply := callTool(t, plugin, "create_server", args, "oc_cleanup_fixture", json.RawMessage(websiteCreatePreview), nil)
+			if !reply.IsError || reply.Code() != "ops_upstream_rejected" {
+				t.Fatalf("create reply = %s", reply.Content)
+			}
+			contains(t, reply.Content, `"notCreated":true`)
+			contains(t, reply.Content, `"stage":"AuthorizeSecurityGroup"`)
+			contains(t, reply.Content, `"upstreamCode":"InvalidParam.SourceCidrIp"`)
+			contains(t, reply.Content, `"upstreamMessage":"bad rule"`)
+			if !reuse && (vpcPolls < 2 || !vswitchWaitSeen) {
+				t.Fatalf("waits did not run before failure: vpcPolls=%d vswitchWaitSeen=%v", vpcPolls, vswitchWaitSeen)
+			}
+			want := []string{"security_group", "vswitch", "vpc"}
+			if reuse {
+				want = []string{"security_group", "vswitch"}
+				if vpcDeleteAttempts != 0 {
+					t.Fatalf("reused VPC was deleted %d times", vpcDeleteAttempts)
+				}
+			} else if vpcDeleteAttempts < 2 {
+				t.Fatalf("DeleteVpc attempts = %d, want a retry after IncorrectVpcStatus", vpcDeleteAttempts)
+			}
+			if !slices.Equal(deleteOrder, want) {
+				t.Fatalf("cleanup order = %v, want %v", deleteOrder, want)
+			}
+			if switchGonePolls < 2 {
+				t.Fatalf("cleanup did not wait for the VSwitch to disappear: polls=%d", switchGonePolls)
+			}
+		})
+	}
+}
+
+// Website security group readback ignores the default egress rule and waits
+// for ingress rules to become visible.
+func TestAliyunWebsiteIgnoresEgressAndWaitsForRuleReadback(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	var ingressReads int
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		response := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		form := req.PostForm
+		switch form.Get("Action") {
+		case "DescribeVpcs":
+			if form.Get("VpcId") == "vpc-existing" {
+				return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+		case "DescribeVSwitches":
+			if form.Get("VpcId") == "vpc-existing" && form.Get("VSwitchId") == "" {
+				return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-existing","VpcId":"vpc-existing","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+		case "DescribeSecurityGroups":
+			return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+		case "CreateSecurityGroup":
+			return response(http.StatusOK, `{"SecurityGroupId":"sg-existing"}`)
+		case "ModifySecurityGroupPolicy":
+			return response(http.StatusOK, `{}`)
+		case "AuthorizeSecurityGroup":
+			return response(http.StatusOK, `{}`)
+		case "DescribeSecurityGroupAttribute":
+			if form.Get("Direction") != "ingress" {
+				return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"egress","IpProtocol":"ALL","PortRange":"-1/-1","Policy":"Accept","DestinationCidrBlock":"0.0.0.0/0"}]}}`)
+			}
+			ingressReads++
+			if ingressReads == 1 {
+				return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[]}}`)
+			}
+			return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
+		case "RunInstances":
+			if form.Get("DryRun") == "true" {
+				return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+			}
+			return response(http.StatusOK, `{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
+		}
+		return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+	})
+	requireResult(t, callTool(t, plugin, "create_server", args, "oc_website_fixture", json.RawMessage(websiteCreatePreview), nil))
+	if ingressReads < 2 {
+		t.Fatalf("ingress rule readback polls = %d, want at least 2", ingressReads)
+	}
+}
+
+// A create failure keeps the upstream code and failing stage readable while
+// keeping credential values out of the reply.
+func TestAliyunCreateErrorReportsUpstreamCodeStageAndRedactsSecrets(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		response := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		form := req.PostForm
+		switch form.Get("Action") {
+		case "DescribeVpcs":
+			return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+		case "DescribeVSwitches":
+			if form.Get("VpcId") == "vpc-existing" && form.Get("VSwitchId") == "" {
+				return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-existing","VpcId":"vpc-existing","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+		case "DescribeSecurityGroups":
+			return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+		case "CreateSecurityGroup":
+			return response(http.StatusBadRequest, `{"Code":"IdempotentParameterMismatch","Message":"client token reused for fixture-id fake"}`)
+		}
+		return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+	})
+	reply := callTool(t, plugin, "create_server", args, "oc_error_fixture", json.RawMessage(websiteCreatePreview), nil)
+	if !reply.IsError || reply.Code() != "ops_upstream_rejected" {
+		t.Fatalf("create reply = %s", reply.Content)
+	}
+	for _, want := range []string{
+		`"notCreated":true`,
+		`"stage":"CreateSecurityGroup"`,
+		`"upstreamCode":"IdempotentParameterMismatch"`,
+		`"upstreamStatus":400`,
+		`"upstreamMessage":"client token reused for [已隐藏] [已隐藏]"`,
+	} {
+		contains(t, reply.Content, want)
+	}
+	raw := string(reply.Raw)
+	if !strings.Contains(raw, "Tool execution failed: ops_upstream_rejected (CreateSecurityGroup: IdempotentParameterMismatch)") {
+		t.Fatalf("readable error text missing: %s", raw)
+	}
+	for _, secret := range []string{"fixture-id", "fake"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("reply leaked %q: %s", secret, raw)
+		}
 	}
 }

@@ -59,10 +59,34 @@ type UpstreamError struct {
 	Status     int
 	VendorCode string
 	Reason     string
+	Stage      string
 }
 
 func (e *UpstreamError) Error() string {
-	return "ops upstream status " + strconv.Itoa(e.Status)
+	text := "ops upstream status " + strconv.Itoa(e.Status)
+	if e.VendorCode != "" {
+		text += " " + e.VendorCode
+	}
+	if e.Stage != "" {
+		text += " at " + e.Stage
+	}
+	return text
+}
+
+// stageError names a local step that failed without an upstream reply.
+type stageError struct {
+	Stage string
+	Err   error
+}
+
+func (e *stageError) Error() string { return e.Stage + ": " + e.Err.Error() }
+func (e *stageError) Unwrap() error { return e.Err }
+
+func atStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &stageError{Stage: stage, Err: err}
 }
 
 var (
