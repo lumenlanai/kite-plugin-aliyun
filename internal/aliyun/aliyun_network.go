@@ -197,7 +197,7 @@ func (a aliyun) waitVPC(ctx context.Context, cred *OpsCredential, region, id str
 			}
 		}
 		if err := a.rpc(attempt, cred, "vpc", region, "DescribeVpcs", url.Values{"VpcId": {id}}, &result); err != nil {
-			if cleanupGone(err) {
+			if resourceGone(err, vpcNotFoundCodes) {
 				return false, nil
 			}
 			return false, err
@@ -220,7 +220,7 @@ func (a aliyun) waitVSwitch(ctx context.Context, cred *OpsCredential, region, id
 			}
 		}
 		if err := a.rpc(attempt, cred, "vpc", region, "DescribeVSwitches", url.Values{"VSwitchId": {id}}, &result); err != nil {
-			if cleanupGone(err) {
+			if resourceGone(err, vswitchNotFoundCodes) {
 				return false, nil
 			}
 			return false, err

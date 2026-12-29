@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -800,6 +801,440 @@ func TestAliyunCreateErrorReportsUpstreamCodeStageAndRedactsSecrets(t *testing.T
 	if !strings.Contains(raw, "Tool execution failed: ops_upstream_rejected (CreateSecurityGroup: IdempotentParameterMismatch)") {
 		t.Fatalf("readable error text missing: %s", raw)
 	}
+	for _, secret := range []string{"fixture-id", "fake"} {
+		if strings.Contains(raw, secret) {
+			t.Fatalf("reply leaked %q: %s", secret, raw)
+		}
+	}
+}
+
+// Cleanup still runs on a fresh finite context after the parent call is
+// cancelled, instead of skipping every created resource.
+func TestAliyunCleanupRunsAfterParentCancel(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var failed bool
+	var order []string
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		response := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		form := req.PostForm
+		switch form.Get("Action") {
+		case "DescribeVpcs":
+			if form.Get("VpcId") == "vpc-cancel" {
+				if failed {
+					return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-cancel","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+		case "CreateVpc":
+			return response(http.StatusOK, `{"VpcId":"vpc-cancel"}`)
+		case "DescribeVSwitches":
+			if form.Get("VSwitchId") == "vsw-cancel" {
+				if failed {
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-cancel","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+		case "CreateVSwitch":
+			return response(http.StatusOK, `{"VSwitchId":"vsw-cancel"}`)
+		case "DescribeSecurityGroups":
+			return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+		case "CreateSecurityGroup":
+			return response(http.StatusOK, `{"SecurityGroupId":"sg-cancel"}`)
+		case "ModifySecurityGroupPolicy":
+			return response(http.StatusOK, `{}`)
+		case "AuthorizeSecurityGroup":
+			failed = true
+			cancel()
+			return response(http.StatusBadRequest, `{"Code":"InvalidParameter","Message":"authorize rejected"}`)
+		case "DeleteSecurityGroup":
+			order = append(order, "security_group")
+			return response(http.StatusOK, `{}`)
+		case "DeleteVSwitch":
+			order = append(order, "vswitch")
+			return response(http.StatusOK, `{}`)
+		case "DeleteVpc":
+			order = append(order, "vpc")
+			return response(http.StatusOK, `{}`)
+		}
+		return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+	})
+	reply := callToolContext(t, ctx, plugin, "create_server", args, "oc_cancel_fixture", json.RawMessage(websiteCreatePreview), nil)
+	requireCode(t, reply, "ops_upstream_rejected")
+	want := []string{"security_group", "vswitch", "vpc"}
+	if !slices.Equal(order, want) {
+		t.Fatalf("cleanup after cancel = %v, want %v", order, want)
+	}
+	if strings.Contains(string(reply.Content), "cleanupRemaining") {
+		t.Fatalf("completed cleanup reported remaining resources: %s", reply.Content)
+	}
+}
+
+// A credential error while polling for a new VPC is returned immediately and
+// the incomplete cleanup keeps the resource id and error.
+func TestAliyunCreateWaitKeepsCredentialError(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	var deleteVpcCalls int
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		response := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		form := req.PostForm
+		switch form.Get("Action") {
+		case "DescribeVpcs":
+			if form.Get("VpcId") == "vpc-denied" {
+				return response(http.StatusNotFound, `{"Code":"InvalidAccessKeyId.NotFound","Message":"invalid key"}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+		case "CreateVpc":
+			return response(http.StatusOK, `{"VpcId":"vpc-denied"}`)
+		case "DeleteVpc":
+			deleteVpcCalls++
+			return response(http.StatusNotFound, `{"Code":"InvalidAccessKeyId.NotFound","Message":"invalid key"}`)
+		}
+		return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+	})
+	reply := callTool(t, plugin, "create_server", args, "oc_denied_fixture", json.RawMessage(websiteCreatePreview), nil)
+	requireCode(t, reply, "credential_rejected")
+	for _, want := range []string{
+		`"stage":"DescribeVpcs"`,
+		`"upstreamCode":"InvalidAccessKeyId.NotFound"`,
+		`"upstreamStatus":404`,
+		`"cleanupRemaining":["vpc vpc-denied: InvalidAccessKeyId.NotFound at DeleteVpc"]`,
+	} {
+		contains(t, reply.Content, want)
+	}
+	if deleteVpcCalls != 1 {
+		t.Fatalf("DeleteVpc calls = %d, want 1", deleteVpcCalls)
+	}
+}
+
+// A temporary NotFound from Delete is confirmed by Describe; if the same
+// resource is still listed, delete is retried in the remaining cleanup time.
+func TestAliyunCleanupRetriesAfterTemporaryNotFound(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	t.Run("vswitch", func(t *testing.T) {
+		var failed bool
+		var deleteCalls int
+		plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+			response := func(status int, body string) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			if err := req.ParseForm(); err != nil {
+				return nil, err
+			}
+			form := req.PostForm
+			switch form.Get("Action") {
+			case "DescribeVpcs":
+				return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+			case "DescribeVSwitches":
+				if form.Get("VSwitchId") == "vsw-temp" {
+					if !failed {
+						return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-temp","Status":"Available"}]}}`)
+					}
+					if deleteCalls < 2 {
+						return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-temp","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+			case "CreateVSwitch":
+				return response(http.StatusOK, `{"VSwitchId":"vsw-temp"}`)
+			case "DescribeSecurityGroups":
+				return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+			case "CreateSecurityGroup":
+				return response(http.StatusOK, `{"SecurityGroupId":"sg-temp"}`)
+			case "ModifySecurityGroupPolicy":
+				return response(http.StatusOK, `{}`)
+			case "AuthorizeSecurityGroup":
+				failed = true
+				return response(http.StatusBadRequest, `{"Code":"InvalidParameter","Message":"boom"}`)
+			case "DeleteSecurityGroup":
+				return response(http.StatusOK, `{}`)
+			case "DeleteVSwitch":
+				deleteCalls++
+				if deleteCalls == 1 {
+					return response(http.StatusNotFound, `{"Code":"InvalidVSwitchId.NotFound","Message":"temporary"}`)
+				}
+				return response(http.StatusOK, `{}`)
+			}
+			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+		})
+		reply := callTool(t, plugin, "create_server", args, "oc_temp_vsw", json.RawMessage(websiteCreatePreview), nil)
+		requireCode(t, reply, "ops_upstream_rejected")
+		contains(t, reply.Content, `"stage":"AuthorizeSecurityGroup"`)
+		if deleteCalls != 2 {
+			t.Fatalf("DeleteVSwitch calls = %d, want 2", deleteCalls)
+		}
+		if strings.Contains(string(reply.Content), "cleanupRemaining") {
+			t.Fatalf("cleanup left resources behind: %s", reply.Content)
+		}
+	})
+	t.Run("vpc", func(t *testing.T) {
+		var failed bool
+		var deleteCalls int
+		plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+			response := func(status int, body string) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			if err := req.ParseForm(); err != nil {
+				return nil, err
+			}
+			form := req.PostForm
+			switch form.Get("Action") {
+			case "DescribeVpcs":
+				if form.Get("VpcId") == "vpc-temp" {
+					if !failed {
+						return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-temp","Status":"Available"}]}}`)
+					}
+					if deleteCalls < 2 {
+						return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-temp","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":0,"Vpcs":{"Vpc":[]}}`)
+			case "CreateVpc":
+				return response(http.StatusOK, `{"VpcId":"vpc-temp"}`)
+			case "DescribeVSwitches":
+				return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+			case "CreateVSwitch":
+				failed = true
+				return response(http.StatusBadRequest, `{"Code":"InvalidParameter","Message":"no switch"}`)
+			case "DeleteVpc":
+				deleteCalls++
+				if deleteCalls == 1 {
+					return response(http.StatusNotFound, `{"Code":"InvalidVpcId.NotFound","Message":"temporary"}`)
+				}
+				return response(http.StatusOK, `{}`)
+			}
+			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+		})
+		reply := callTool(t, plugin, "create_server", args, "oc_temp_vpc", json.RawMessage(websiteCreatePreview), nil)
+		requireCode(t, reply, "ops_upstream_rejected")
+		contains(t, reply.Content, `"stage":"CreateVSwitch"`)
+		contains(t, reply.Content, `"upstreamCode":"InvalidParameter"`)
+		if deleteCalls != 2 {
+			t.Fatalf("DeleteVpc calls = %d, want 2", deleteCalls)
+		}
+		if strings.Contains(string(reply.Content), "cleanupRemaining") {
+			t.Fatalf("cleanup left resources behind: %s", reply.Content)
+		}
+	})
+}
+
+// Processing token codes in any spelling leave the create outcome unknown,
+// with no notCreated flag and no network cleanup.
+func TestAliyunCreateMissingProcessingTokenIsNotRejected(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	for _, code := range []string{"TOKEN_PROCESSING", "TokenProcessing", "token_processing"} {
+		t.Run(code, func(t *testing.T) {
+			var cleanupCalled bool
+			plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+				response := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				if err := req.ParseForm(); err != nil {
+					return nil, err
+				}
+				form := req.PostForm
+				switch form.Get("Action") {
+				case "DescribeVpcs":
+					return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+				case "DescribeVSwitches":
+					if form.Get("VpcId") == "vpc-existing" && form.Get("VSwitchId") == "" {
+						return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-existing","VpcId":"vpc-existing","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				case "DescribeSecurityGroups":
+					return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+				case "CreateSecurityGroup":
+					return response(http.StatusOK, `{"SecurityGroupId":"sg-existing"}`)
+				case "ModifySecurityGroupPolicy":
+					return response(http.StatusOK, `{}`)
+				case "AuthorizeSecurityGroup":
+					return response(http.StatusOK, `{}`)
+				case "DescribeSecurityGroupAttribute":
+					return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
+				case "RunInstances":
+					if form.Get("DryRun") == "true" {
+						return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+					}
+					return response(http.StatusConflict, fmt.Sprintf(`{"Code":%q,"Message":"still processing"}`, code))
+				case "DeleteSecurityGroup", "DeleteVSwitch", "DeleteVpc":
+					cleanupCalled = true
+					return response(http.StatusOK, `{}`)
+				}
+				return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+			})
+			reply := callTool(t, plugin, "create_server", args, "oc_processing_fixture", json.RawMessage(websiteCreatePreview), nil)
+			requireCode(t, reply, "ops_outcome_unknown")
+			if cleanupCalled {
+				t.Fatal("processing token triggered network cleanup")
+			}
+			if strings.Contains(string(reply.Content), "notCreated") {
+				t.Fatalf("processing token claimed notCreated: %s", reply.Content)
+			}
+			for _, want := range []string{
+				`"stage":"RunInstances"`,
+				fmt.Sprintf(`"upstreamCode":%q`, code),
+				`"upstreamStatus":409`,
+			} {
+				contains(t, reply.Content, want)
+			}
+		})
+	}
+}
+
+// DryRun and formal RunInstances keep their ClientTokens within 64 bytes while
+// the original call id remains on tags for reconciliation.
+func TestAliyunCreateTokensFitLengthLimit(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	for _, tc := range []struct {
+		name, callID string
+		short        bool
+	}{
+		{"dry run boundary", strings.Repeat("a", 61), true},
+		{"formal request over limit", strings.Repeat("b", 65), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var runToken, runTag, dryToken string
+			plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+				response := func(status int, body string) (*http.Response, error) {
+					return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				}
+				if err := req.ParseForm(); err != nil {
+					return nil, err
+				}
+				form := req.PostForm
+				if token := form.Get("ClientToken"); token != "" && len(token) > 64 {
+					return response(http.StatusBadRequest, `{"Code":"InvalidClientToken.ValueNotSupported","Message":"client token too long"}`)
+				}
+				switch form.Get("Action") {
+				case "DescribeVpcs":
+					return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+				case "DescribeVSwitches":
+					if form.Get("VpcId") == "vpc-existing" && form.Get("VSwitchId") == "" {
+						return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-existing","VpcId":"vpc-existing","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+					}
+					return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+				case "DescribeSecurityGroups":
+					return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+				case "CreateSecurityGroup":
+					return response(http.StatusOK, `{"SecurityGroupId":"sg-existing"}`)
+				case "ModifySecurityGroupPolicy":
+					return response(http.StatusOK, `{}`)
+				case "AuthorizeSecurityGroup":
+					return response(http.StatusOK, `{}`)
+				case "DescribeSecurityGroupAttribute":
+					return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
+				case "RunInstances":
+					if form.Get("DryRun") == "true" {
+						dryToken = form.Get("ClientToken")
+						return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+					}
+					runToken, runTag = form.Get("ClientToken"), form.Get("Tag.1.Value")
+					return response(http.StatusOK, `{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
+				}
+				return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+			})
+			requireResult(t, callTool(t, plugin, "create_server", args, tc.callID, json.RawMessage(websiteCreatePreview), nil))
+			if dryToken == "" || len(dryToken) > 64 {
+				t.Fatalf("DryRun ClientToken = %q", dryToken)
+			}
+			if len(runToken) == 0 || len(runToken) > 64 {
+				t.Fatalf("RunInstances ClientToken = %q", runToken)
+			}
+			if runTag != tc.callID {
+				t.Fatalf("RunInstances Tag.1.Value = %q, want the original call id", runTag)
+			}
+			if tc.short && runToken != tc.callID {
+				t.Fatalf("short call id token changed: %q", runToken)
+			}
+			if !tc.short && (runToken == tc.callID || len(runToken) != 64) {
+				t.Fatalf("overlong call id token = %q", runToken)
+			}
+		})
+	}
+}
+
+// A failure after the instance exists stays outcome-unknown, keeps known
+// resources and reports the real upstream error instead of a synthetic 502.
+func TestAliyunCreatePartialFailureKeepsOutcomeUnknownAndRealUpstream(t *testing.T) {
+	const args = `{"region":"us-west-1","instanceType":"ecs.e-c1m2.large","image":"ubuntu-fixture","diskGiB":40}`
+	eipPreview := strings.Replace(websiteCreatePreview, `"publicIp":"ephemeral"`, `"publicIp":"eip"`, 1)
+	if eipPreview == websiteCreatePreview {
+		t.Fatal("EIP preview fixture was not updated")
+	}
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		response := func(status int, body string) (*http.Response, error) {
+			return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+		}
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		form := req.PostForm
+		switch form.Get("Action") {
+		case "DescribeVpcs":
+			return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-existing","Status":"Available"}]}}`)
+		case "DescribeVSwitches":
+			if form.Get("VpcId") == "vpc-existing" && form.Get("VSwitchId") == "" {
+				return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-existing","VpcId":"vpc-existing","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+			}
+			return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+		case "DescribeSecurityGroups":
+			return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+		case "CreateSecurityGroup":
+			return response(http.StatusOK, `{"SecurityGroupId":"sg-partial"}`)
+		case "ModifySecurityGroupPolicy":
+			return response(http.StatusOK, `{}`)
+		case "AuthorizeSecurityGroup":
+			return response(http.StatusOK, `{}`)
+		case "DescribeSecurityGroupAttribute":
+			return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"}]}}`)
+		case "RunInstances":
+			if form.Get("DryRun") == "true" {
+				return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+			}
+			return response(http.StatusOK, `{"InstanceIdSets":{"InstanceIdSet":["i-partial"]}}`)
+		case "DescribeEipAddresses":
+			return response(http.StatusOK, `{"TotalCount":0,"EipAddresses":{"EipAddress":[]}}`)
+		case "AllocateEipAddress":
+			return response(http.StatusForbidden, `{"Code":"AccessDenied","Message":"denied for fixture-id fake"}`)
+		}
+		return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+	})
+	reply := callTool(t, plugin, "create_server", args, "oc_partial_fixture", json.RawMessage(eipPreview), nil)
+	requireCode(t, reply, "ops_outcome_unknown")
+	for _, want := range []string{
+		`"instanceId":"i-partial"`,
+		`"region":"us-west-1"`,
+		`{"kind":"server","id":"i-partial"}`,
+		`{"kind":"security_group","id":"sg-partial"}`,
+		`"stage":"AllocateEipAddress"`,
+		`"upstreamCode":"AccessDenied"`,
+		`"upstreamStatus":403`,
+		`"upstreamMessage":"denied for [已隐藏] [已隐藏]"`,
+	} {
+		contains(t, reply.Content, want)
+	}
+	if strings.Contains(string(reply.Content), "notCreated") {
+		t.Fatalf("partial failure claimed notCreated: %s", reply.Content)
+	}
+	if strings.Contains(string(reply.Content), `"upstreamStatus":502`) {
+		t.Fatalf("partial failure reported synthetic status 502: %s", reply.Content)
+	}
+	raw := string(reply.Raw)
 	for _, secret := range []string{"fixture-id", "fake"} {
 		if strings.Contains(raw, secret) {
 			t.Fatalf("reply leaked %q: %s", secret, raw)

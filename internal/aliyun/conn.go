@@ -89,6 +89,23 @@ func atStage(stage string, err error) error {
 	return &stageError{Stage: stage, Err: err}
 }
 
+// cleanupIncompleteError keeps resources whose cleanup did not finish beside
+// the failure that caused the cleanup.
+type cleanupIncompleteError struct {
+	Err       error
+	Remaining []string
+}
+
+func (e *cleanupIncompleteError) Error() string { return e.Err.Error() }
+func (e *cleanupIncompleteError) Unwrap() error { return e.Err }
+
+func withCleanupFailure(err error, remaining []string) error {
+	if err == nil || len(remaining) == 0 {
+		return err
+	}
+	return &cleanupIncompleteError{Err: err, Remaining: remaining}
+}
+
 var (
 	errUncertainOutcome = errors.New("could not confirm ops upstream outcome")
 	errBadReply         = errors.New("invalid ops upstream response")

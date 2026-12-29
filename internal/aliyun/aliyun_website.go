@@ -130,7 +130,7 @@ func (a aliyun) ensureWebsiteNetwork(ctx context.Context, cred *OpsCredential, s
 	network.Zone = spec.Zone
 	defer func() {
 		if failure != nil {
-			a.cleanupNetwork(ctx, cred, spec.Region, network)
+			failure = withCleanupFailure(failure, a.cleanupNetwork(ctx, cred, spec.Region, network))
 		}
 	}()
 	var vpcs struct {

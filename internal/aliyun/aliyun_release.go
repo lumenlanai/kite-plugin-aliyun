@@ -40,8 +40,10 @@ func (s *createState) failed(err error) server.Result {
 	}
 	if !s.mayExist {
 		body["notCreated"] = true
-	} else if s.autoRelease {
-		code = "ops_outcome_unknown"
+	} else {
+		if s.autoRelease || processingError(err) {
+			code = "ops_outcome_unknown"
+		}
 		if s.instanceID != "" {
 			body["instanceId"], body["region"], body["created"] = s.instanceID, s.region, s.created
 		}
@@ -77,6 +79,11 @@ func (s *createState) failed(err error) server.Result {
 	if upstreamMessage != "" {
 		message += ": " + upstreamMessage
 	}
+	var cleanup *cleanupIncompleteError
+	if errors.As(err, &cleanup) && len(cleanup.Remaining) > 0 {
+		body["cleanupRemaining"] = cleanup.Remaining
+		message += "; cleanup remaining: " + strings.Join(cleanup.Remaining, "; ")
+	}
 	text, _ := json.Marshal(map[string]string{"type": "text", "text": message})
 	return server.Result{Content: []json.RawMessage{text}, StructuredContent: body, IsError: true}
 }
@@ -101,13 +108,22 @@ func cleanMessage(value string) string {
 	return value
 }
 
+func isProcessingCode(code string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(code, "_", ""))
+	return strings.Contains(normalized, "idempot") || strings.Contains(normalized, "tokenprocessing")
+}
+
+func processingError(err error) bool {
+	var vendor *UpstreamError
+	return errors.As(err, &vendor) && isProcessingCode(vendor.VendorCode)
+}
+
 // definitelyRejected reports a refusal that cannot have created anything. A
 // repeated client token is excluded: an earlier request may still succeed.
 func definitelyRejected(err error) bool {
 	var vendor *UpstreamError
 	return errors.As(err, &vendor) && vendor.Status >= 400 && vendor.Status < 500 && vendor.Status != 408 &&
-		vendor.VendorCode != "" && !strings.Contains(vendor.VendorCode, "Idempot") &&
-		!strings.Contains(vendor.VendorCode, "TokenProcessing")
+		vendor.VendorCode != "" && !isProcessingCode(vendor.VendorCode)
 }
 
 func wantsIP(spec OpsServerSpec) bool {
