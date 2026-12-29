@@ -40,15 +40,82 @@ func (s *createState) failed(err error) server.Result {
 	}
 	if !s.mayExist {
 		body["notCreated"] = true
-	} else if s.autoRelease {
-		code = "ops_outcome_unknown"
+	} else {
+		if s.autoRelease || processingError(err) {
+			code = "ops_outcome_unknown"
+		}
 		if s.instanceID != "" {
 			body["instanceId"], body["region"], body["created"] = s.instanceID, s.region, s.created
 		}
 	}
 	body["code"] = string(code)
-	text, _ := json.Marshal(map[string]string{"type": "text", "text": "Tool execution failed: " + string(code) + detail})
+	stage, upstreamCode, upstreamMessage, upstreamStatus := errorDetails(err)
+	if stage != "" {
+		body["stage"] = stage
+	}
+	if upstreamCode != "" {
+		body["upstreamCode"] = upstreamCode
+	}
+	if upstreamMessage != "" {
+		body["upstreamMessage"] = upstreamMessage
+	}
+	if upstreamStatus != 0 {
+		body["upstreamStatus"] = upstreamStatus
+	}
+	message := "Tool execution failed: " + string(code) + detail
+	if stage != "" || upstreamCode != "" {
+		message += " ("
+		if stage != "" {
+			message += stage
+		}
+		if stage != "" && upstreamCode != "" {
+			message += ": "
+		}
+		if upstreamCode != "" {
+			message += upstreamCode
+		}
+		message += ")"
+	}
+	if upstreamMessage != "" {
+		message += ": " + upstreamMessage
+	}
+	var cleanup *cleanupIncompleteError
+	if errors.As(err, &cleanup) && len(cleanup.Remaining) > 0 {
+		body["cleanupRemaining"] = cleanup.Remaining
+		message += "; cleanup remaining: " + strings.Join(cleanup.Remaining, "; ")
+	}
+	text, _ := json.Marshal(map[string]string{"type": "text", "text": message})
 	return server.Result{Content: []json.RawMessage{text}, StructuredContent: body, IsError: true}
+}
+
+func errorDetails(err error) (stage, code, message string, status int) {
+	var upstream *UpstreamError
+	if errors.As(err, &upstream) {
+		code, message, status, stage = upstream.VendorCode, cleanMessage(upstream.Reason), upstream.Status, upstream.Stage
+	}
+	var staged *stageError
+	if errors.As(err, &staged) && stage == "" {
+		stage = staged.Stage
+	}
+	return
+}
+
+func cleanMessage(value string) string {
+	value = strings.Join(strings.Fields(value), " ")
+	if runes := []rune(value); len(runes) > 240 {
+		value = string(runes[:240]) + "…"
+	}
+	return value
+}
+
+func isProcessingCode(code string) bool {
+	normalized := strings.ToLower(strings.ReplaceAll(code, "_", ""))
+	return strings.Contains(normalized, "idempot") || strings.Contains(normalized, "tokenprocessing")
+}
+
+func processingError(err error) bool {
+	var vendor *UpstreamError
+	return errors.As(err, &vendor) && isProcessingCode(vendor.VendorCode)
 }
 
 // definitelyRejected reports a refusal that cannot have created anything. A
@@ -56,8 +123,7 @@ func (s *createState) failed(err error) server.Result {
 func definitelyRejected(err error) bool {
 	var vendor *UpstreamError
 	return errors.As(err, &vendor) && vendor.Status >= 400 && vendor.Status < 500 && vendor.Status != 408 &&
-		vendor.VendorCode != "" && !strings.Contains(vendor.VendorCode, "Idempot") &&
-		!strings.Contains(vendor.VendorCode, "TokenProcessing")
+		vendor.VendorCode != "" && !isProcessingCode(vendor.VendorCode)
 }
 
 func wantsIP(spec OpsServerSpec) bool {

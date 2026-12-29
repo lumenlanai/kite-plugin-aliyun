@@ -42,7 +42,11 @@ func (a aliyun) eip(ctx context.Context, cred *OpsCredential, region, id string)
 
 // aliWait reserves time for the other requests in the invocation.
 func aliWait(ctx context.Context, probe func(context.Context) (bool, error)) error {
-	attempt, cancel := context.WithTimeout(ctx, 25*time.Second)
+	return aliWaitFor(ctx, 25*time.Second, time.Second, probe)
+}
+
+func aliWaitFor(ctx context.Context, limit, interval time.Duration, probe func(context.Context) (bool, error)) error {
+	attempt, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	for attempt.Err() == nil {
 		done, err := probe(attempt)
@@ -52,11 +56,8 @@ func aliWait(ctx context.Context, probe func(context.Context) (bool, error)) err
 		if done || err != nil {
 			return err
 		}
-		timer := time.NewTimer(time.Second)
-		select {
-		case <-attempt.Done():
-			timer.Stop()
-		case <-timer.C:
+		if !sleepCtx(attempt, interval) {
+			break
 		}
 	}
 	return attempt.Err()
@@ -74,7 +75,7 @@ func (a aliyun) allocateEIP(ctx context.Context, cred *OpsCredential, spec OpsSe
 		return found[0], nil
 	}
 	params := url.Values{"ChargeType": {"PostPaid"}, "InternetChargeType": {"PayByTraffic"}, "ISP": {"BGP"},
-		"Bandwidth": {strconv.Itoa(spec.BandwidthMbps)}, "ClientToken": {callID}, "Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}}
+		"Bandwidth": {strconv.Itoa(spec.BandwidthMbps)}, "ClientToken": {clientToken(callID, "allocate-eip")}, "Tag.1.Key": {"kite-call"}, "Tag.1.Value": {callID}}
 	aliTags(params, spec.Tags, 2)
 	var allocated aliEIP
 	if err := a.rpc(ctx, cred, "vpc", spec.Region, "AllocateEipAddress", params, &allocated); err != nil {
@@ -100,7 +101,7 @@ func (a aliyun) waitEIP(ctx context.Context, cred *OpsCredential, region, id, in
 }
 
 func (a aliyun) bindEIP(ctx context.Context, cred *OpsCredential, region, id, instance, callID string) (aliEIP, error) {
-	params := url.Values{"AllocationId": {id}, "InstanceId": {instance}, "InstanceType": {"EcsInstance"}, "ClientToken": {callID}}
+	params := url.Values{"AllocationId": {id}, "InstanceId": {instance}, "InstanceType": {"EcsInstance"}, "ClientToken": {clientToken(callID, "bind-eip")}}
 	if err := a.rpc(ctx, cred, "vpc", region, "AssociateEipAddress", params, nil); err != nil {
 		return aliEIP{}, err
 	}
@@ -108,7 +109,7 @@ func (a aliyun) bindEIP(ctx context.Context, cred *OpsCredential, region, id, in
 }
 
 func (a aliyun) detachEIP(ctx context.Context, cred *OpsCredential, region, id, instance, callID string) error {
-	params := url.Values{"AllocationId": {id}, "InstanceId": {instance}, "InstanceType": {"EcsInstance"}, "ClientToken": {callID}}
+	params := url.Values{"AllocationId": {id}, "InstanceId": {instance}, "InstanceType": {"EcsInstance"}, "ClientToken": {clientToken(callID, "unbind-eip")}}
 	if err := a.rpc(ctx, cred, "vpc", region, "UnassociateEipAddress", params, nil); err != nil {
 		return err
 	}
@@ -199,7 +200,7 @@ func (a aliyun) releaseEIP(ctx context.Context, cred *OpsCredential, region, id,
 	} else if row.Status != "Available" {
 		return ErrAliyunPreviewStale
 	}
-	return a.rpc(ctx, cred, "vpc", region, "ReleaseEipAddress", url.Values{"AllocationId": {id}, "ClientToken": {callID}}, nil)
+	return a.rpc(ctx, cred, "vpc", region, "ReleaseEipAddress", url.Values{"AllocationId": {id}, "ClientToken": {clientToken(callID, "release-eip")}}, nil)
 }
 
 func (a aliyun) previewStart(ctx context.Context, cred *OpsCredential, in aliArgs) (json.RawMessage, error) {

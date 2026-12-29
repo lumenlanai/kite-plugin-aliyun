@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -27,6 +28,11 @@ func (r toolReply) Code() string {
 
 func callTool(t *testing.T, plugin *server.Server, tool, args, callID string, preview json.RawMessage, reconcile any) toolReply {
 	t.Helper()
+	return callToolContext(t, t.Context(), plugin, tool, args, callID, preview, reconcile)
+}
+
+func callToolContext(t *testing.T, ctx context.Context, plugin *server.Server, tool, args, callID string, preview json.RawMessage, reconcile any) toolReply {
+	t.Helper()
 	if args == "" {
 		args = "{}"
 	}
@@ -50,7 +56,7 @@ func callTool(t *testing.T, plugin *server.Server, tool, args, callID string, pr
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw := plugin.Handle(t.Context(), request)
+	raw := plugin.Handle(ctx, request)
 	var response struct {
 		Result toolReply       `json:"result"`
 		Error  json.RawMessage `json:"error"`

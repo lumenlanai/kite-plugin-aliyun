@@ -242,10 +242,13 @@ func (code operationCode) Error() string { return string(code) }
 
 func failureCode(err error) operationCode {
 	var upstream *UpstreamError
+	var partial *partialCreateError
 	var coded operationCode
 	switch {
 	case errors.As(err, &coded):
 		return coded
+	case errors.As(err, &partial):
+		return "ops_outcome_unknown"
 	case errors.Is(err, ErrInput), errors.Is(err, ErrUnknownTool):
 		return "mcp_input_invalid"
 	case errors.Is(err, ErrInstanceMissing):
