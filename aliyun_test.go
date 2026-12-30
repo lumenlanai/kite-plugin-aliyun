@@ -1302,6 +1302,7 @@ func TestAliyunSSHSources(t *testing.T) {
 	for _, extra := range []string{"", `,"publicIp":"none"`} {
 		preview := requireResult(t, callTool(t, plugin, "quote_server", with(extra, sources), "oc_ssh", nil, nil))
 		contains(t, preview, `"sshCidrs":["2001:db8::/48","203.0.113.0/24"]`)
+		contains(t, preview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
 		before := runs
 		requireCode(t, callTool(t, plugin, "create_server", with(extra, `["198.51.100.0/24"]`), "oc_ssh", preview, nil), "ops_preview_stale")
 		if runs != before || rules != nil {
@@ -1313,7 +1314,7 @@ func TestAliyunSSHSources(t *testing.T) {
 
 	// The hosted service quotes without sources and adds them when it creates.
 	preview := requireResult(t, callTool(t, plugin, "quote_server", with("", ""), "oc_hosted", nil, nil))
-	if strings.Contains(string(preview), "sshCidrs") {
+	if strings.Contains(string(preview), "sshCidrs") || strings.Contains(string(preview), "SSH allowed from") {
 		t.Fatalf("quote without SSH sources names them: %s", preview)
 	}
 	requireCode(t, callTool(t, plugin, "create_server", with("", ""), "oc_hosted", preview, nil), "mcp_input_invalid")

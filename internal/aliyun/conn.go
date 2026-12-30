@@ -281,6 +281,9 @@ func cloudPreview(label, en string, spec cloudArgs, unit, bandwidth, estimate *M
 		HashFields: stable,
 		Spec:       &cloudQuoteSpec{Image: spec.Image, Zone: spec.Zone, SSHCIDRs: spec.SSHCIDRs},
 	}
+	if len(spec.SSHCIDRs) > 0 {
+		preview.Lines = append(preview.Lines, opsLocalized("ops.preview.ssh_sources", map[string]any{"sources": strings.Join(spec.SSHCIDRs, ", ")}))
+	}
 	return json.Marshal(preview)
 }
 

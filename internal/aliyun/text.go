@@ -15,6 +15,7 @@ var messages = map[string]LocalText{
 	"ops.preview.create_server":  {ZH: "创建服务器", EN: "Create server"},
 	"ops.preview.release_server": {ZH: "释放服务器", EN: "Release server"},
 	"ops.preview.start_server":   {ZH: "启动服务器", EN: "Start server"},
+	"ops.preview.ssh_sources":    {ZH: "允许 SSH 登录的来源：{sources}", EN: "SSH allowed from: {sources}"},
 	"ops.price.compute":          {ZH: "计算 {price}/时", EN: "Compute {price}/hr"},
 	"ops.price.disk":             {ZH: "系统盘 {price}/时", EN: "System disk {price}/hr"},
 	"ops.price.eip_bound":        {ZH: "公网 IP 绑定时保有费 {price}/时", EN: "Public IP retention while attached {price}/hr"},

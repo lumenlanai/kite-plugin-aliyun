@@ -448,6 +448,9 @@ func aliQuoteLines(quote OpsServerQuote, start bool) []LocalText {
 	if quote.Spec.Ingress == aliWebsite && !start {
 		lines = append(lines, opsLocalized("ops.price.rebuild", nil))
 	}
+	if !start && len(quote.Spec.SSHCIDRs) > 0 {
+		lines = append(lines, opsLocalized("ops.preview.ssh_sources", map[string]any{"sources": strings.Join(quote.Spec.SSHCIDRs, ", ")}))
+	}
 	return lines
 }
 
