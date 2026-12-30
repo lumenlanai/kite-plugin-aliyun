@@ -1241,3 +1241,98 @@ func TestAliyunCreatePartialFailureKeepsOutcomeUnknownAndRealUpstream(t *testing
 		}
 	}
 }
+
+// SSH sources reach the security group normalized, and what a preview froze
+// cannot be changed by the create that follows it.
+func TestAliyunSSHSources(t *testing.T) {
+	var runs int
+	var rules url.Values
+	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		if err := req.ParseForm(); err != nil {
+			return nil, err
+		}
+		body := ""
+		switch req.PostForm.Get("Action") {
+		case "DescribePrice":
+			body = `{"PriceInfo":{"Price":{"TradePrice":0.05,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":0.03},{"Resource":"systemDisk","TradePrice":0.02}]}}}}`
+		case "DescribeVSwitches":
+			body = `{"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-fixture","VpcId":"vpc-fixture","ZoneId":"cn-hangzhou-h"}]}}`
+		case "DescribeSecurityGroups":
+			body = `{"SecurityGroups":{"SecurityGroup":[]}}`
+		case "CreateSecurityGroup":
+			body = `{"SecurityGroupId":"sg-fixture"}`
+		case "AuthorizeSecurityGroup":
+			rules, body = req.PostForm, `{}`
+		case "RunInstances":
+			if req.PostForm.Get("DryRun") == "true" {
+				return &http.Response{StatusCode: http.StatusBadRequest, Body: io.NopCloser(strings.NewReader(`{"Code":"DryRunOperation"}`))}, nil
+			}
+			runs++
+			body = `{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`
+		default:
+			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", req.PostForm.Get("Action"))
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})
+	const base = `{"region":"cn-hangzhou","zone":"cn-hangzhou-h","instanceType":"ecs.fixture","image":"ubuntu","diskGiB":40`
+	with := func(extra, sources string) string {
+		if sources != "" {
+			extra += `,"sshCidrs":` + sources
+		}
+		return base + extra + "}"
+	}
+	const sources = `["203.0.113.9/24","2001:db8::1/48","203.0.113.0/24"]`
+	requireRules := func() {
+		t.Helper()
+		want := map[string]string{
+			"Permissions.1.Ipv6SourceCidrIp": "2001:db8::/48", "Permissions.1.SourceCidrIp": "",
+			"Permissions.2.SourceCidrIp": "203.0.113.0/24", "Permissions.2.Ipv6SourceCidrIp": "",
+			"Permissions.2.PortRange": "22/22", "Permissions.3.PortRange": "",
+		}
+		for field, value := range want {
+			if rules.Get(field) != value {
+				t.Fatalf("%s = %q, want %q", field, rules.Get(field), value)
+			}
+		}
+		rules = nil
+	}
+
+	// A public IP option makes the quote a server quote; without it the older
+	// quote with only an image and a zone is written.
+	for _, extra := range []string{"", `,"publicIp":"none"`} {
+		preview := requireResult(t, callTool(t, plugin, "quote_server", with(extra, sources), "oc_ssh", nil, nil))
+		contains(t, preview, `"sshCidrs":["2001:db8::/48","203.0.113.0/24"]`)
+		contains(t, preview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
+		before := runs
+		requireCode(t, callTool(t, plugin, "create_server", with(extra, `["198.51.100.0/24"]`), "oc_ssh", preview, nil), "ops_preview_stale")
+		if runs != before || rules != nil {
+			t.Fatal("changed SSH sources reached Alibaba Cloud")
+		}
+		requireResult(t, callTool(t, plugin, "create_server", with(extra, sources), "oc_ssh", preview, nil))
+		requireRules()
+	}
+
+	// The hosted service quotes without sources and adds them when it creates.
+	preview := requireResult(t, callTool(t, plugin, "quote_server", with("", ""), "oc_hosted", nil, nil))
+	if strings.Contains(string(preview), "sshCidrs") || strings.Contains(string(preview), "SSH allowed from") {
+		t.Fatalf("quote without SSH sources names them: %s", preview)
+	}
+	requireCode(t, callTool(t, plugin, "create_server", with("", ""), "oc_hosted", preview, nil), "mcp_input_invalid")
+	requireResult(t, callTool(t, plugin, "create_server", with("", sources), "oc_hosted", preview, nil))
+	requireRules()
+
+	const network = `{"region":"cn-hangzhou","zone":"cn-hangzhou-h","instanceType":"ecs.fixture"`
+	requireCode(t, callTool(t, plugin, "ensure_network", network+"}", "oc_network", nil, nil), "mcp_input_invalid")
+	for _, invalid := range []string{`["0.0.0.0/0"]`, `["::/0"]`, `["203.0.113.1"]`} {
+		for tool, args := range map[string]string{
+			"quote_server":   with("", invalid),
+			"create_server":  with("", invalid),
+			"ensure_network": network + `,"sshCidrs":` + invalid + "}",
+		} {
+			requireCode(t, callTool(t, plugin, tool, args, "oc_invalid", preview, nil), "mcp_input_invalid")
+		}
+	}
+	if rules != nil {
+		t.Fatal("refused SSH sources reached Alibaba Cloud")
+	}
+}

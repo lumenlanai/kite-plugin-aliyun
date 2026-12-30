@@ -5,7 +5,7 @@ description: Operate Alibaba Cloud from Kite - account, billing, servers, networ
 
 # Alibaba Cloud in Kite
 
-Tools appear with the `aliyun__` prefix, for example `aliyun__list_resources`. Use only the tools you can see: a Kite setup may keep some of them for its own screens. If a tool named here is missing, say so and let the user do that step in Kite or in the Alibaba Cloud console.
+Tools appear with the `aliyun_` prefix, for example `aliyun_list_resources`. The short names below leave it out; call each tool by the full name shown in your current tool list. Use only the tools you can see: a Kite setup may keep some of them for its own screens. If a tool named here is missing, say so and let the user do that step in Kite or in the Alibaba Cloud console.
 
 ## Read first
 
@@ -40,7 +40,11 @@ The user's settings for this connection can require more confirmations or turn a
 3. `create_server` with the same arguments as the quote. The preview in the confirmation is the price the user approves. If anything changes, quote again.
 4. Read the receipt, then `list_resources`, and report the server ID, address and release time you actually got.
 
-`create_server` prepares its own network; do not call `ensure_network` for it. With `ingress: "cloudflare-https"` the new server accepts HTTPS from Cloudflare only and no SSH rule is added. These tools take no list of SSH source addresses, so a create with the default `ssh-relay` ingress can be refused with `mcp_input_invalid`. If that happens, do not invent parameters: ask the user to add the server from Kite's server screens or the Alibaba Cloud console.
+`create_server` prepares its own network; do not call `ensure_network` for it.
+
+- With the default `ingress: "ssh-relay"`, pass a non-empty `sshCidrs`: the IPv4 or IPv6 CIDR ranges allowed to reach SSH on port 22. A range that opens to everyone (`/0`) is refused. Pass the same list to `quote_server` and `create_server`.
+- With `ingress: "cloudflare-https"`, the new server accepts HTTPS on port 443 from Cloudflare only, and `sshCidrs` is not required. If you pass it, SSH is also allowed from those ranges.
+- If you are not sure which source ranges to allow, ask the user first. Never make one up or pass `0.0.0.0/0`.
 
 `publicIp` can be `ephemeral` (default), `eip` or `none`. `spot` makes a preemptible server that Alibaba Cloud can reclaim; agree on that with the user first.
 

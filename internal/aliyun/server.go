@@ -221,6 +221,9 @@ func previewContext(ctx context.Context, raw json.RawMessage) (context.Context, 
 	if quote := preview.Quote; quote != nil {
 		ctx = WithAliyunQuote(ctx, quote)
 	}
+	if spec := preview.LegacySpec; spec != nil {
+		ctx = withAliyunSSHCIDRs(ctx, spec.SSHCIDRs)
+	}
 	if fields := preview.HashFields; len(fields) > 0 && !bytes.Equal(fields, []byte("null")) {
 		canonical, err := canonicalAliyunEffect(fields)
 		if err != nil {

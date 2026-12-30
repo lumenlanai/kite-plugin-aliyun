@@ -238,8 +238,9 @@ type cloudQuote struct {
 }
 
 type cloudQuoteSpec struct {
-	Image string `json:"image"`
-	Zone  string `json:"zone"`
+	Image    string   `json:"image"`
+	Zone     string   `json:"zone"`
+	SSHCIDRs []string `json:"sshCidrs,omitempty"`
 }
 
 type cloudCreated struct {
@@ -278,7 +279,10 @@ func cloudPreview(label, en string, spec cloudArgs, unit, bandwidth, estimate *M
 			Lines: []LocalText{{ZH: description, EN: description}},
 			Quote: &OpsQuote{Unit: *unit, Per: "hour", Bandwidth: bandwidth, MonthlyEstimate: estimate}},
 		HashFields: stable,
-		Spec:       &cloudQuoteSpec{Image: spec.Image, Zone: spec.Zone},
+		Spec:       &cloudQuoteSpec{Image: spec.Image, Zone: spec.Zone, SSHCIDRs: spec.SSHCIDRs},
+	}
+	if len(spec.SSHCIDRs) > 0 {
+		preview.Lines = append(preview.Lines, opsLocalized("ops.preview.ssh_sources", map[string]any{"sources": strings.Join(spec.SSHCIDRs, ", ")}))
 	}
 	return json.Marshal(preview)
 }

@@ -92,6 +92,12 @@
           "zone": {
             "type": "string"
           },
+          "sshCidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
           "spot": {
             "type": "object",
             "properties": {
@@ -189,6 +195,12 @@
           },
           "zone": {
             "type": "string"
+          },
+          "sshCidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           }
         },
         "required": [
@@ -218,6 +230,12 @@
           },
           "zone": {
             "type": "string"
+          },
+          "sshCidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
           },
           "name": {
             "type": "string"

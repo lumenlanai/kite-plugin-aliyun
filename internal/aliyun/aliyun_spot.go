@@ -49,6 +49,18 @@ func aliyunQuoteFrom(ctx context.Context) *OpsServerQuote {
 	return quote
 }
 
+type aliSSHCIDRsKey struct{}
+
+// withAliyunSSHCIDRs carries the SSH sources of a preview that has no server quote.
+func withAliyunSSHCIDRs(ctx context.Context, cidrs []string) context.Context {
+	return context.WithValue(ctx, aliSSHCIDRsKey{}, cidrs)
+}
+
+func aliyunSSHCIDRsFrom(ctx context.Context) []string {
+	cidrs, _ := ctx.Value(aliSSHCIDRsKey{}).([]string)
+	return cidrs
+}
+
 type aliEffectKey struct{}
 
 func WithAliyunEffect(ctx context.Context, fields json.RawMessage) context.Context {
@@ -103,6 +115,11 @@ func (in aliArgs) spec() OpsServerSpec {
 }
 
 func (in aliArgs) validate() error {
+	if len(in.SSHCIDRs) > 0 {
+		if _, err := aliCIDRs(in.SSHCIDRs, false); err != nil {
+			return err
+		}
+	}
 	if in.Ingress != "" && in.Ingress != "ssh-relay" && in.Ingress != aliWebsite ||
 		in.PublicIP != "" && !slices.Contains([]string{"none", "ephemeral", "eip"}, in.PublicIP) ||
 		in.MetadataTokens != "" && in.MetadataTokens != "required" ||
@@ -431,6 +448,9 @@ func aliQuoteLines(quote OpsServerQuote, start bool) []LocalText {
 	if quote.Spec.Ingress == aliWebsite && !start {
 		lines = append(lines, opsLocalized("ops.price.rebuild", nil))
 	}
+	if !start && len(quote.Spec.SSHCIDRs) > 0 {
+		lines = append(lines, opsLocalized("ops.preview.ssh_sources", map[string]any{"sources": strings.Join(quote.Spec.SSHCIDRs, ", ")}))
+	}
 	return lines
 }
 
@@ -459,6 +479,13 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	}
 	if spec.InstanceType == "" || spec.DiskGiB <= 0 || !validRegion(spec.Region) {
 		return nil, ErrInput
+	}
+	if len(spec.SSHCIDRs) > 0 {
+		cidrs, err := aliCIDRs(spec.SSHCIDRs, false)
+		if err != nil {
+			return nil, err
+		}
+		spec.SSHCIDRs = cidrs
 	}
 	if !start {
 		if spec.BandwidthMbps == 0 {

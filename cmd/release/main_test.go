@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestBuild(t *testing.T) {
@@ -93,27 +94,54 @@ func TestPackagesCarryTheGuide(t *testing.T) {
 	if err := json.Unmarshal(raw, &manifest); err != nil {
 		t.Fatal(err)
 	}
-	// The real package recipe, with its output elsewhere and no compiling.
-	out := t.TempDir()
-	if output, err := exec.Command("make", "-C", "../..", "package", "CURDIR="+out, "GO=true").CombinedOutput(); err != nil {
-		t.Fatalf("make package: %v\n%s", err, output)
+	// The real package recipe, with its output elsewhere and no compiling. It runs
+	// twice, in two time zones and at two times, and must write the same bytes.
+	pack := func(zone string) string {
+		out := t.TempDir()
+		command := exec.Command("make", "-C", "../..", "package", "CURDIR="+out, "GO=true")
+		command.Env = append(os.Environ(), "TZ="+zone)
+		if output, err := command.CombinedOutput(); err != nil {
+			t.Fatalf("make package: %v\n%s", err, output)
+		}
+		return filepath.Join(out, "dist")
 	}
+	first := pack("UTC")
+	// A zip stores times in steps of two seconds.
+	time.Sleep(2100 * time.Millisecond)
+	second := pack("Asia/Shanghai")
+	stamp := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	guide := "skills/" + manifest.Name + "/SKILL.md"
 	for _, platform := range []string{"any", "darwin-amd64", "darwin-arm64", "linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"} {
-		archive, err := zip.OpenReader(filepath.Join(out, "dist", manifest.Name+"-"+manifest.Version+"-"+platform+".zip"))
+		name := manifest.Name + "-" + manifest.Version + "-" + platform + ".zip"
+		body, err := os.ReadFile(filepath.Join(first, name))
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer archive.Close()
+		again, err := os.ReadFile(filepath.Join(second, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(body, again) {
+			t.Errorf("%s: the two packages differ", platform)
+		}
+		archive, err := zip.NewReader(bytes.NewReader(body), int64(len(body)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, entry := range archive.File {
+			if strings.HasPrefix(entry.Name, "./") || !entry.Modified.Equal(stamp) {
+				t.Errorf("%s: entry %q modified %s", platform, entry.Name, entry.Modified.UTC())
+			}
+		}
 		file, err := archive.Open(guide)
 		if err != nil {
 			t.Fatalf("%s: package has no %s: %v", platform, guide, err)
 		}
-		body, err := io.ReadAll(file)
+		content, err := io.ReadAll(file)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.HasPrefix(string(body), "---\nname: "+manifest.Name+"\ndescription: ") {
+		if !strings.HasPrefix(string(content), "---\nname: "+manifest.Name+"\ndescription: ") {
 			t.Fatalf("%s: %s must be named after the plugin", platform, guide)
 		}
 	}

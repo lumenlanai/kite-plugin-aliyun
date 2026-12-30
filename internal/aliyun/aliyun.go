@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -523,8 +522,16 @@ func (a aliyun) quote(ctx context.Context, cred *OpsCredential, in cloudArgs, st
 	if start {
 		return cloudPreview(text("zh", "ops.preview.start_server", nil), text("en", "ops.preview.start_server", nil), in, unit, nil, estimate, in.InstanceID, in.InstanceType, price.TradePrice, price.Currency)
 	}
-	return cloudPreview(text("zh", "ops.preview.create_server", nil), text("en", "ops.preview.create_server", nil), in, unit, nil, estimate, in.InstanceType, in.Region, in.Image, in.DiskGiB,
-		in.BandwidthMbps, price.TradePrice, price.Currency)
+	stable := []any{in.InstanceType, in.Region, in.Image, in.DiskGiB, in.BandwidthMbps, price.TradePrice, price.Currency}
+	// Added only when given, so that a quote without SSH sources hashes as before.
+	if len(in.SSHCIDRs) > 0 {
+		cidrs, err := aliCIDRs(in.SSHCIDRs, false)
+		if err != nil {
+			return nil, err
+		}
+		in.SSHCIDRs, stable = cidrs, append(stable, cidrs)
+	}
+	return cloudPreview(text("zh", "ops.preview.create_server", nil), text("en", "ops.preview.create_server", nil), in, unit, nil, estimate, stable...)
 }
 
 var ErrInstanceMissing = errors.New("server instance not found")
@@ -764,11 +771,9 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 	if callID == "" || len(in.SSHCIDRs) == 0 {
 		return network, ErrInput
 	}
-	for _, cidr := range in.SSHCIDRs {
-		prefix, err := netip.ParsePrefix(cidr)
-		if err != nil || prefix.Bits() == 0 {
-			return network, ErrInput
-		}
+	cidrs, err := aliCIDRs(in.SSHCIDRs, false)
+	if err != nil {
+		return network, err
 	}
 	defer func() {
 		if failure != nil {
@@ -822,7 +827,7 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 			return network, atStage("CreateVSwitch", err)
 		}
 	}
-	reused, err := a.reusableGroup(ctx, cred, in.Region, network.VpcID, in.SSHCIDRs)
+	reused, err := a.reusableGroup(ctx, cred, in.Region, network.VpcID, cidrs)
 	if err != nil {
 		return network, err
 	}
@@ -839,11 +844,15 @@ func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloud
 		return network, atStage("CreateSecurityGroup", errBadReply)
 	}
 	permissions := url.Values{"SecurityGroupId": {group.SecurityGroupId}}
-	for i, cidr := range in.SSHCIDRs {
+	for i, cidr := range cidrs {
 		key := "Permissions." + strconv.Itoa(i+1) + "."
 		permissions.Set(key+"IpProtocol", "tcp")
 		permissions.Set(key+"PortRange", "22/22")
-		permissions.Set(key+"SourceCidrIp", cidr)
+		field := "SourceCidrIp"
+		if strings.Contains(cidr, ":") {
+			field = "Ipv6SourceCidrIp"
+		}
+		permissions.Set(key+field, cidr)
 	}
 	return network, a.rpc(ctx, cred, "ecs", in.Region, "AuthorizeSecurityGroup", permissions, nil)
 }
@@ -1077,6 +1086,26 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 	spec := in.spec()
 	if quote != nil {
 		spec = quote.Spec
+	}
+	// SSH sources the user approved win over the arguments of this call. A quote
+	// without them leaves the arguments, which the host may fill in at create time.
+	if spec.Ingress != aliWebsite {
+		frozen := aliyunSSHCIDRsFrom(ctx)
+		if quote != nil {
+			frozen = quote.Spec.SSHCIDRs
+		}
+		if len(frozen) > 0 {
+			if len(in.SSHCIDRs) > 0 {
+				cidrs, err := aliCIDRs(in.SSHCIDRs, false)
+				if err != nil {
+					return nil, err
+				}
+				if !slices.Equal(cidrs, frozen) {
+					return nil, ErrAliyunPreviewStale
+				}
+			}
+			in.SSHCIDRs = frozen
+		}
 	}
 	a.state.autoRelease = in.AutoReleaseAt != nil
 	if spec.InstanceType == "" || spec.Image == "" || spec.DiskGiB <= 0 {
