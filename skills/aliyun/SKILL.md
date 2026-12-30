@@ -22,7 +22,7 @@ The plugin works with `cn-hangzhou`, `cn-beijing`, `cn-shanghai`, `cn-shenzhen`,
 
 Reading runs directly. Creating, starting and releasing a server, `ensure_network`, `associate_eip` and `sync_ingress_profile` are held for the user's decision: the reply says `needs_confirmation` and carries a `callId` and a preview. Tell the user what the preview says, then wait. Check the result with `kite_get_ops_call` and that `callId`. Do not send the same call again while it is waiting, and never report it as done before the result says so.
 
-`stop_server` may run at once, without a confirmation. Ask the user before calling it. Its preview names the target server and notes that disks and retained resources keep being billed after the server stops.
+`stop_server` may run at once, without a confirmation. Ask the user before calling it. Its preview names the target server and explains what keeps being billed after the server stops.
 
 The user's settings for this connection can require more confirmations or turn actions off. Do not try another route around a refusal.
 
@@ -62,7 +62,7 @@ A release time makes Alibaba Cloud release the server by itself.
 
 ## Stop or release
 
-**Stopping keeps the server.** It can still cost money: disks and elastic IPs go on being billed, and unless the server is stopped in economical mode, so do not say that a stopped server is free. `stop_server` does not choose the mode; its preview shows the target server and the disk charges that continue. See [Economical mode](https://www.alibabacloud.com/help/en/ecs/user-guide/economical-mode).
+**Stopping keeps the server.** It can still cost money: disks and elastic IPs go on being billed, and unless the server is stopped in economical mode, so do compute resources. `stop_server` does not choose the mode, so do not say that a stopped server is free. Its preview shows the target server and what goes on being billed. See [Economical mode](https://www.alibabacloud.com/help/en/ecs/user-guide/economical-mode).
 
 **Releasing removes the server and cannot be undone.**
 
