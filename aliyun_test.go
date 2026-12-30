@@ -18,6 +18,7 @@ import (
 func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	price := "0.021258"
 	var acquired, attached, released, bound, detached, failAllocation, missingBilling bool
+	var checkStopPreviewBudget bool
 	var runCount, dryCount, groupReads, groupDeletes, stoppedReads int
 	var run url.Values
 	releaseActions := []string{}
@@ -151,6 +152,18 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			run = args
 			return response(`{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
 		case "DescribeInstances":
+			if checkStopPreviewBudget {
+				checkStopPreviewBudget = false
+				if deadline, ok := req.Context().Deadline(); !ok || deadline.After(time.Now().Add(30*time.Second)) {
+					t.Errorf("expected a 30 second preview_stop_server budget, got %v", deadline)
+				}
+			}
+			if args.Get("InstanceIds") == `["i-missing"]` {
+				return response(`{"TotalCount":0,"Instances":{"Instance":[]}}`)
+			}
+			if args.Get("InstanceIds") == `["i-noname"]` {
+				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-noname","InstanceType":"ecs.e-c1m2.large","Status":"Running"}]}}`)
+			}
 			if args.Get("InstanceIds") == `["i-stopped"]` && args.Get("RegionId") == "us-west-1" {
 				stoppedReads++
 				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-stopped","Status":"Stopped"}]}}`)
@@ -283,6 +296,11 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	ingressPreview := requireResult(t, callTool(t, plugin, "preview_sync_ingress_profile", target, "oc_ingress", nil, nil))
 	contains(t, ingressPreview, `"Port":"443/443"`)
 	contains(t, ingressPreview, `"CIDR":"173.245.48.0/20"`)
+	contains(t, ingressPreview, `"zh":"目标服务器：fixture（us-west-1）"`)
+	contains(t, ingressPreview, `"en":"Target server: fixture (us-west-1)"`)
+	contains(t, ingressPreview, `"zh":"当前 443 规则与 Cloudflare 公布的网段一致，无增删变更。"`)
+	contains(t, ingressPreview, `"en":"Current HTTPS 443 rules already match Cloudflare’s published ranges; no changes."`)
+	contains(t, ingressPreview, `现有 SSH 规则保留`)
 	ingress := requireResult(t, callTool(t, plugin, "sync_ingress_profile", target, "oc_ingress", ingressPreview, nil))
 	contains(t, ingress, `"securityGroupMatches":true`)
 	checked := requireResult(t, callTool(t, plugin, "check_ingress_profile",
@@ -291,6 +309,23 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 
 	start := requireResult(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil))
 	contains(t, start, "0.0240")
+	checkStopPreviewBudget = true
+	stopPreview := requireResult(t, callTool(t, plugin, "preview_stop_server", target, "", nil, nil))
+	contains(t, stopPreview, `"zh":"停止服务器"`)
+	contains(t, stopPreview, `"en":"Stop server"`)
+	contains(t, stopPreview, `{"zh":"fixture · ecs.e-c1m2.large · us-west-1","en":"fixture · ecs.e-c1m2.large · us-west-1"}`)
+	for _, fragment := range []string{"按量付费实例", "节省停机模式", "云盘", "固定公网 IP", "系统盘与数据盘", "持续计费", "以阿里云页面为准"} {
+		contains(t, stopPreview, fragment)
+	}
+	for _, fragment := range []string{"pay-as-you-go", "economical stop mode", "system disk, data disks", "fixed public IP", "keep being billed", "Check Alibaba Cloud"} {
+		contains(t, stopPreview, fragment)
+	}
+	if strings.Contains(string(stopPreview), "StopInstance") || strings.Contains(string(stopPreview), "StoppedMode") {
+		t.Fatalf("stop preview exposes internal API names: %s", stopPreview)
+	}
+	fallbackStop := requireResult(t, callTool(t, plugin, "preview_stop_server", `{"region":"us-west-1","instanceId":"i-noname"}`, "", nil, nil))
+	contains(t, fallbackStop, `{"zh":"i-noname · ecs.e-c1m2.large · us-west-1","en":"i-noname · ecs.e-c1m2.large · us-west-1"}`)
+	requireCode(t, callTool(t, plugin, "preview_stop_server", `{"region":"us-west-1","instanceId":"i-missing"}`, "", nil, nil), "not_found")
 	const otherTarget = `{"region":"cn-hangzhou","instanceId":"i-other"}`
 	startConfirmed := requireResult(t, callTool(t, plugin, "preview_start_server", otherTarget, "oc_start", start, nil))
 	startReceipt := requireResult(t, callTool(t, plugin, "start_server", otherTarget, "oc_start", startConfirmed, nil))
@@ -387,6 +422,58 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	if !reflect.DeepEqual(wantLegacy, run) {
 		t.Fatalf("generic create request = %v, want %v", run, wantLegacy)
 	}
+
+	t.Run("ingress preview lists target and 443 changes", func(t *testing.T) {
+		instanceName := "web-front"
+		plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+			response := func(body string) (*http.Response, error) {
+				return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			if req.URL.Hostname() == "api.cloudflare.com" {
+				if req.Method != http.MethodGet || req.URL.Path != "/client/v4/ips" || req.Header.Get("Authorization") != "" {
+					return nil, fmt.Errorf("unexpected Cloudflare network source request")
+				}
+				return response(`{"success":true,"result":{"ipv4_cidrs":["173.245.48.0/20","198.51.100.0/24"],"ipv6_cidrs":[],"etag":"fixture"}}`)
+			}
+			if err := req.ParseForm(); err != nil {
+				return nil, err
+			}
+			switch req.PostForm.Get("Action") {
+			case "DescribeInstances":
+				return response(fmt.Sprintf(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-website","InstanceName":%q,"Status":"Running","InstanceType":"ecs.e-c1m2.large","SecurityGroupIds":{"SecurityGroupId":["sg-website"]}}]}}`, instanceName))
+			case "DescribeSecurityGroups":
+				if req.PostForm.Get("SecurityGroupId") != "sg-website" {
+					return nil, fmt.Errorf("unexpected security group query")
+				}
+				return response(`{"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-profile","TagValue":"cloudflare-https"},{"TagKey":"kite-call","TagValue":"oc_website"}]}}]}}`)
+			case "DescribeSecurityGroupAttribute":
+				return response(`{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"103.21.244.0/22"},
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"},
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","SourceCidrIp":"203.0.113.0/24"}
+				]}}`)
+			}
+			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", req.PostForm.Get("Action"))
+		})
+		preview := requireResult(t, callTool(t, plugin, "preview_sync_ingress_profile", `{"region":"us-west-1","instanceId":"i-website"}`, "", nil, nil))
+		contains(t, preview, `"zh":"目标服务器：web-front（us-west-1）"`)
+		contains(t, preview, `"en":"Target server: web-front (us-west-1)"`)
+		contains(t, preview, `"zh":"将新增放开的 443 网段：198.51.100.0/24"`)
+		contains(t, preview, `"en":"HTTPS 443 ranges to allow: 198.51.100.0/24"`)
+		contains(t, preview, `"zh":"将撤销的 443 网段：103.21.244.0/22"`)
+		contains(t, preview, `"en":"HTTPS 443 ranges to remove: 103.21.244.0/22"`)
+		contains(t, preview, `现有 SSH 规则保留`)
+		var parsed struct {
+			HashFields []json.RawMessage `json:"hashFields"`
+		}
+		if err := json.Unmarshal(preview, &parsed); err != nil || len(parsed.HashFields) != 3 {
+			t.Fatalf("ingress preview hashFields changed: %s", preview)
+		}
+		instanceName = ""
+		fallback := requireResult(t, callTool(t, plugin, "preview_sync_ingress_profile", `{"region":"us-west-1","instanceId":"i-website"}`, "", nil, nil))
+		contains(t, fallback, `"zh":"目标服务器：i-website（us-west-1）"`)
+		contains(t, fallback, `"en":"Target server: i-website (us-west-1)"`)
+	})
 }
 
 func TestAliyunAccountAndDNS(t *testing.T) {
@@ -1250,7 +1337,9 @@ func TestAliyunCreatePartialFailureKeepsOutcomeUnknownAndRealUpstream(t *testing
 func TestAliyunSSHSources(t *testing.T) {
 	var runs int
 	var rules url.Values
+	var upstreamCalls int
 	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+		upstreamCalls++
 		if err := req.ParseForm(); err != nil {
 			return nil, err
 		}
@@ -1306,9 +1395,10 @@ func TestAliyunSSHSources(t *testing.T) {
 		preview := requireResult(t, callTool(t, plugin, "quote_server", with(extra, sources), "oc_ssh", nil, nil))
 		contains(t, preview, `"sshCidrs":["2001:db8::/48","203.0.113.0/24"]`)
 		contains(t, preview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
-		before := runs
+		before, callsBefore := runs, upstreamCalls
 		requireCode(t, callTool(t, plugin, "create_server", with(extra, `["198.51.100.0/24"]`), "oc_ssh", preview, nil), "ops_preview_stale")
-		if runs != before || rules != nil {
+		requireCode(t, callTool(t, plugin, "create_server", with(extra, `[]`), "oc_ssh", preview, nil), "ops_preview_stale")
+		if runs != before || upstreamCalls != callsBefore || rules != nil {
 			t.Fatal("changed SSH sources reached Alibaba Cloud")
 		}
 		requireResult(t, callTool(t, plugin, "create_server", with(extra, sources), "oc_ssh", preview, nil))
@@ -1321,6 +1411,7 @@ func TestAliyunSSHSources(t *testing.T) {
 		t.Fatalf("quote without SSH sources names them: %s", preview)
 	}
 	requireCode(t, callTool(t, plugin, "create_server", with("", ""), "oc_hosted", preview, nil), "mcp_input_invalid")
+	requireCode(t, callTool(t, plugin, "create_server", with("", `[]`), "oc_hosted", preview, nil), "mcp_input_invalid")
 	requireResult(t, callTool(t, plugin, "create_server", with("", sources), "oc_hosted", preview, nil))
 	requireRules()
 
@@ -1334,9 +1425,10 @@ func TestAliyunSSHSources(t *testing.T) {
 		`["::ffff:203.0.113.10/128"]`,
 	} {
 		for tool, args := range map[string]string{
-			"quote_server":   with("", invalid),
-			"create_server":  with("", invalid),
-			"ensure_network": network + `,"sshCidrs":` + invalid + "}",
+			"quote_server":           with("", invalid),
+			"create_server":          with("", invalid),
+			"ensure_network":         network + `,"sshCidrs":` + invalid + "}",
+			"preview_ensure_network": network + `,"sshCidrs":` + invalid + "}",
 		} {
 			requireCode(t, callTool(t, plugin, tool, args, "oc_invalid", preview, nil), "mcp_input_invalid")
 		}
@@ -1345,10 +1437,47 @@ func TestAliyunSSHSources(t *testing.T) {
 		t.Fatal("refused SSH sources reached Alibaba Cloud")
 	}
 
+	previewNetworkArgs := network + `,"sshCidrs":` + sources + "}"
+	previewCalls := upstreamCalls
+	networkPreview := requireResult(t, callTool(t, plugin, "preview_ensure_network", previewNetworkArgs, "", nil, nil))
+	contains(t, networkPreview, `"zh":"准备网络（放开 SSH 22 端口）"`)
+	contains(t, networkPreview, `"en":"Prepare network (open SSH port 22)"`)
+	contains(t, networkPreview, `{"zh":"cn-hangzhou · cn-hangzhou-h · ecs.fixture","en":"cn-hangzhou · cn-hangzhou-h · ecs.fixture"}`)
+	contains(t, networkPreview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
+	contains(t, networkPreview, `缺少默认交换机或可复用安全组时，可能新建专有网络、交换机与安全组`)
+	contains(t, networkPreview, `If no default vSwitch or reusable security group exists`)
+	contains(t, networkPreview, `"hashFields":["cn-hangzhou","cn-hangzhou-h","ecs.fixture",["2001:db8::/48","203.0.113.0/24"]]`)
+	noZonePreview := requireResult(t, callTool(t, plugin, "preview_ensure_network", `{"region":"cn-hangzhou","instanceType":"ecs.fixture","sshCidrs":`+sources+`}`, "", nil, nil))
+	contains(t, noZonePreview, `{"zh":"cn-hangzhou · ecs.fixture","en":"cn-hangzhou · ecs.fixture"}`)
+	if upstreamCalls != previewCalls {
+		t.Fatal("preview_ensure_network called Alibaba Cloud")
+	}
+	for _, tc := range []struct{ name, args, code string }{
+		{"missing sources", network + "}", "mcp_input_invalid"},
+		{"empty sources", network + `,"sshCidrs":[]}`, "mcp_input_invalid"},
+		{"missing region", `{"instanceType":"ecs.fixture","sshCidrs":` + sources + `}`, "mcp_input_invalid"},
+		{"invalid region", `{"region":"CN Hangzhou","instanceType":"ecs.fixture","sshCidrs":` + sources + `}`, "mcp_input_invalid"},
+		{"missing instance type", `{"region":"cn-hangzhou","sshCidrs":` + sources + `}`, "mcp_input_invalid"},
+	} {
+		requireCode(t, callTool(t, plugin, "preview_ensure_network", tc.args, "", nil, nil), tc.code)
+	}
+	callsBeforeStale := upstreamCalls
+	requireCode(t, callTool(t, plugin, "ensure_network", network+`,"sshCidrs":["198.51.100.0/24"]}`, "oc_network_preview", networkPreview, nil), "ops_preview_stale")
+	if upstreamCalls != callsBeforeStale || rules != nil {
+		t.Fatal("changed network SSH sources reached Alibaba Cloud")
+	}
+	networkReceipt := requireResult(t, callTool(t, plugin, "ensure_network", previewNetworkArgs, "oc_network_preview", networkPreview, nil))
+	contains(t, networkReceipt, `"SecurityGroupID":"sg-fixture"`)
+	if rules == nil || rules.Get("Permissions.1.Ipv6SourceCidrIp") != "2001:db8::/48" || rules.Get("Permissions.2.SourceCidrIp") != "203.0.113.0/24" {
+		t.Fatalf("approved network rules = %v", rules)
+	}
+	rules = nil
+
 	t.Run("website ssh sources", func(t *testing.T) {
 		var runs int
 		var rules []url.Values
 		var groupCreated bool
+		var permissions string
 		plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
 			response := func(status int, body string) (*http.Response, error) {
 				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
@@ -1380,19 +1509,36 @@ func TestAliyunSSHSources(t *testing.T) {
 				return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
 			case "CreateSecurityGroup":
 				groupCreated = true
+				permissions = ""
 				return response(http.StatusOK, `{"SecurityGroupId":"sg-website"}`)
 			case "ModifySecurityGroupPolicy":
 				return response(http.StatusOK, `{}`)
 			case "AuthorizeSecurityGroup":
 				rules = append(rules, form)
+				var rows []map[string]string
+				for i := 1; ; i++ {
+					prefix := fmt.Sprintf("Permissions.%d.", i)
+					port := form.Get(prefix + "PortRange")
+					if port == "" {
+						break
+					}
+					row := map[string]string{"Direction": "ingress", "IpProtocol": "TCP", "PortRange": port, "Policy": "Accept"}
+					if cidr := form.Get(prefix + "SourceCidrIp"); cidr != "" {
+						row["SourceCidrIp"] = cidr
+					}
+					if cidr := form.Get(prefix + "Ipv6SourceCidrIp"); cidr != "" {
+						row["Ipv6SourceCidrIp"] = cidr
+					}
+					rows = append(rows, row)
+				}
+				raw, _ := json.Marshal(rows)
+				permissions = string(raw)
 				return response(http.StatusOK, `{}`)
 			case "DescribeSecurityGroupAttribute":
-				return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[
-					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"},
-					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","Ipv6SourceCidrIp":"2001:db8::/48"},
-					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"103.21.244.0/22"},
-					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","SourceCidrIp":"203.0.113.0/24"}
-				]}}`)
+				if permissions == "" {
+					permissions = `[{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"},{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","Ipv6SourceCidrIp":"2001:db8::/48"},{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"103.21.244.0/22"},{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","SourceCidrIp":"203.0.113.0/24"}]`
+				}
+				return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":`+permissions+`}}`)
 			case "RunInstances":
 				if form.Get("DryRun") == "true" {
 					return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
@@ -1413,7 +1559,13 @@ func TestAliyunSSHSources(t *testing.T) {
 		preview := requireResult(t, callTool(t, plugin, "quote_server", websiteArgs(sources), "oc_website_ssh", nil, nil))
 		contains(t, preview, `"sshCidrs":["2001:db8::/48","203.0.113.0/24"]`)
 		contains(t, preview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
+		contains(t, preview, `"zh":"开放 HTTPS（443）端口，仅限 Cloudflare 回源地址（共 2 个网段）。"`)
+		contains(t, preview, `"en":"Open HTTPS (443) to Cloudflare origin-pull addresses only (2 ranges)."`)
+		if strings.Contains(string(preview), "不开放 SSH") || strings.Contains(string(preview), "SSH (22) is not opened") {
+			t.Fatalf("website quote with SSH sources says SSH is closed: %s", preview)
+		}
 		requireCode(t, callTool(t, plugin, "create_server", websiteArgs(`["198.51.100.0/24"]`), "oc_website_ssh", preview, nil), "ops_preview_stale")
+		requireCode(t, callTool(t, plugin, "create_server", websiteArgs(`[]`), "oc_website_ssh", preview, nil), "ops_preview_stale")
 		if runs != 0 || len(rules) != 0 {
 			t.Fatal("changed website SSH sources reached Alibaba Cloud")
 		}
@@ -1438,9 +1590,26 @@ func TestAliyunSSHSources(t *testing.T) {
 			}
 		}
 		noSSH := requireResult(t, callTool(t, plugin, "quote_server", websiteArgs(""), "oc_website_no_ssh", nil, nil))
+		contains(t, noSSH, `"zh":"开放 HTTPS（443）端口，仅限 Cloudflare 回源地址（共 2 个网段）。"`)
+		contains(t, noSSH, `"en":"Open HTTPS (443) to Cloudflare origin-pull addresses only (2 ranges)."`)
+		contains(t, noSSH, `"zh":"不开放 SSH（22）端口。"`)
+		contains(t, noSSH, `"en":"SSH (22) is not opened."`)
 		requireCode(t, callTool(t, plugin, "create_server", websiteArgs(sources), "oc_website_no_ssh", noSSH, nil), "ops_preview_stale")
 		if runs != 2 || len(rules) != 1 {
 			t.Fatal("website create with unexpected SSH sources reached Alibaba Cloud")
+		}
+		requireResult(t, callTool(t, plugin, "create_server", websiteArgs(`[]`), "oc_website_no_ssh", noSSH, nil))
+		if runs != 3 || len(rules) != 2 {
+			t.Fatalf("website create with explicit empty sshCidrs runs=%d rules=%d", runs, len(rules))
+		}
+		for field, value := range map[string]string{
+			"Permissions.1.PortRange": "443/443", "Permissions.1.SourceCidrIp": "103.21.244.0/22",
+			"Permissions.2.PortRange": "443/443", "Permissions.2.SourceCidrIp": "173.245.48.0/20",
+			"Permissions.3.PortRange": "",
+		} {
+			if rules[1].Get(field) != value {
+				t.Fatalf("website no-SSH %s = %q, want %q", field, rules[1].Get(field), value)
+			}
 		}
 	})
 }

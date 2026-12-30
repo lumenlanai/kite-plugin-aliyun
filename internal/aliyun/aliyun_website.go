@@ -409,12 +409,27 @@ func (a aliyun) ingressProfile(ctx context.Context, cred *OpsCredential, in aliA
 		"securityGroupMatches": slices.Equal(https, live.IPv4), "nginxRealIP": realIPState}
 	fields := []any{ref[0], rules, live.SHA256}
 	if tool == "preview_sync_ingress_profile" {
+		server := instance.InstanceName
+		if server == "" {
+			server = in.InstanceID
+		}
+		add, remove := aliWebsiteHTTPSDiff(https, live.IPv4)
+		lines := []LocalText{opsLocalized("ops.ingress.target", map[string]any{"server": server, "region": in.Region})}
+		if len(add) > 0 {
+			lines = append(lines, opsLocalized("ops.ingress.add", map[string]any{"cidrs": strings.Join(add, ", ")}))
+		}
+		if len(remove) > 0 {
+			lines = append(lines, opsLocalized("ops.ingress.remove", map[string]any{"cidrs": strings.Join(remove, ", ")}))
+		}
+		if len(add) == 0 && len(remove) == 0 {
+			lines = append(lines, opsLocalized("ops.ingress.current", nil))
+		}
+		lines = append(lines, opsLocalized("ops.ingress.sync_detail", nil))
 		return json.Marshal(struct {
 			OpsPreview
 			HashFields []any `json:"hashFields"`
 		}{
-			OpsPreview: OpsPreview{Summary: opsLocalized("ops.ingress.sync", nil),
-				Lines: []LocalText{opsLocalized("ops.ingress.sync_detail", nil)}},
+			OpsPreview: OpsPreview{Summary: opsLocalized("ops.ingress.sync", nil), Lines: lines},
 			HashFields: fields,
 		})
 	}
@@ -430,17 +445,28 @@ func (a aliyun) ingressProfile(ctx context.Context, cred *OpsCredential, in aliA
 	return json.Marshal(result)
 }
 
-func (a aliyun) syncWebsiteHTTPS(ctx context.Context, cred *OpsCredential, region, group string, old, want []string) error {
-	var remove, add []aliWebsiteRule
+func aliWebsiteHTTPSDiff(old, want []string) (add, remove []string) {
 	for _, cidr := range old {
 		if !slices.Contains(want, cidr) {
-			remove = append(remove, aliWebsiteRule{"443/443", cidr})
+			remove = append(remove, cidr)
 		}
 	}
 	for _, cidr := range want {
 		if !slices.Contains(old, cidr) {
-			add = append(add, aliWebsiteRule{"443/443", cidr})
+			add = append(add, cidr)
 		}
+	}
+	return add, remove
+}
+
+func (a aliyun) syncWebsiteHTTPS(ctx context.Context, cred *OpsCredential, region, group string, old, want []string) error {
+	addCIDRs, removeCIDRs := aliWebsiteHTTPSDiff(old, want)
+	var remove, add []aliWebsiteRule
+	for _, cidr := range removeCIDRs {
+		remove = append(remove, aliWebsiteRule{"443/443", cidr})
+	}
+	for _, cidr := range addCIDRs {
+		add = append(add, aliWebsiteRule{"443/443", cidr})
 	}
 	if err := a.writeWebsiteRules(ctx, cred, region, group, "RevokeSecurityGroup", remove); err != nil {
 		return err

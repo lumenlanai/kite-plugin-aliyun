@@ -48,6 +48,9 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 	if err := decodeArgs(args, &in); err != nil {
 		return nil, err
 	}
+	if (tool == "preview_ensure_network" || tool == "ensure_network") && (in.Region == "" || in.InstanceType == "") {
+		return nil, ErrInput
+	}
 	if in.Region == "" && (tool == "preview_start_server" || tool == "start_server" || tool == "check_ingress_profile" || tool == "preview_sync_ingress_profile" || tool == "sync_ingress_profile" || tool == "associate_eip" || tool == "preview_associate_eip") {
 		if err := a.resolveStartRegion(ctx, cred, &in.cloudArgs); err != nil {
 			return nil, err
@@ -81,7 +84,16 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		return a.ingressProfile(ctx, cred, in, tool)
 	case "preview_associate_eip", "associate_eip":
 		return a.associateEIP(ctx, cred, in, tool, callID)
+	case "preview_ensure_network":
+		return ensureNetworkPreview(in)
 	case "ensure_network":
+		fields, err := ensureNetworkFields(in)
+		if err != nil {
+			return nil, err
+		}
+		if err := checkAliyunEffect(ctx, fields); err != nil {
+			return nil, err
+		}
 		network, err := a.ensureNetwork(ctx, cred, in.cloudArgs, callID)
 		if err != nil {
 			return nil, err
@@ -89,6 +101,8 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 		return json.Marshal(network)
 	case "create_server":
 		return a.create(ctx, cred, in, callID)
+	case "preview_stop_server":
+		return a.stopPreview(ctx, cred, in)
 	case "stop_server", "start_server":
 		if in.InstanceID == "" {
 			return nil, ErrInput
@@ -767,6 +781,72 @@ func (a aliyun) networkByCall(ctx context.Context, cred *OpsCredential, region, 
 	return cloudNetwork{VpcID: group.VpcId, SecurityGroupID: group.SecurityGroupId, SubnetID: subnet.VSwitchId, Zone: subnet.ZoneId}, nil
 }
 
+func normalizeEnsureNetwork(in aliArgs) (region, zone, instanceType string, cidrs []string, err error) {
+	if !validRegion(in.Region) || in.InstanceType == "" || len(in.SSHCIDRs) == 0 {
+		return "", "", "", nil, ErrInput
+	}
+	cidrs, err = aliCIDRs(in.SSHCIDRs, false)
+	if err != nil {
+		return "", "", "", nil, err
+	}
+	return in.Region, in.Zone, in.InstanceType, cidrs, nil
+}
+
+func ensureNetworkFields(in aliArgs) ([]any, error) {
+	region, zone, instanceType, cidrs, err := normalizeEnsureNetwork(in)
+	if err != nil {
+		return nil, err
+	}
+	return []any{region, zone, instanceType, cidrs}, nil
+}
+
+func ensureNetworkPreview(in aliArgs) (json.RawMessage, error) {
+	region, zone, instanceType, cidrs, err := normalizeEnsureNetwork(in)
+	if err != nil {
+		return nil, err
+	}
+	parts := []string{region}
+	if zone != "" {
+		parts = append(parts, zone)
+	}
+	parts = append(parts, instanceType)
+	config := strings.Join(parts, " · ")
+	view := struct {
+		OpsPreview
+		HashFields []any `json:"hashFields"`
+	}{
+		OpsPreview: OpsPreview{
+			Summary: opsLocalized("ops.preview.ensure_network", nil),
+			Lines: []LocalText{
+				{ZH: config, EN: config},
+				opsLocalized("ops.preview.ssh_sources", map[string]any{"sources": strings.Join(cidrs, ", ")}),
+				opsLocalized("ops.preview.ensure_network_hint", nil),
+			},
+		},
+		HashFields: []any{region, zone, instanceType, cidrs},
+	}
+	return json.Marshal(view)
+}
+
+func (a aliyun) stopPreview(ctx context.Context, cred *OpsCredential, in aliArgs) (json.RawMessage, error) {
+	instance, err := a.instance(ctx, cred, in.cloudArgs)
+	if err != nil {
+		return nil, err
+	}
+	name := instance.InstanceName
+	if name == "" {
+		name = in.InstanceID
+	}
+	config := strings.Trim(strings.Join([]string{name, instance.InstanceType, in.Region}, " · "), " ·")
+	return json.Marshal(OpsPreview{
+		Summary: opsLocalized("ops.preview.stop_server", nil),
+		Lines: []LocalText{
+			{ZH: config, EN: config},
+			opsLocalized("ops.preview.stop_billing", nil),
+		},
+	})
+}
+
 func (a aliyun) ensureNetwork(ctx context.Context, cred *OpsCredential, in cloudArgs, callID string) (network cloudNetwork, failure error) {
 	if callID == "" || len(in.SSHCIDRs) == 0 {
 		return network, ErrInput
@@ -1095,7 +1175,7 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 	if quote != nil {
 		frozen = quote.Spec.SSHCIDRs
 	}
-	if len(in.SSHCIDRs) > 0 {
+	if in.SSHCIDRs != nil {
 		cidrs, err := aliCIDRs(in.SSHCIDRs, false)
 		if err != nil {
 			return nil, err

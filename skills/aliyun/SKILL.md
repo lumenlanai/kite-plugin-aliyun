@@ -20,9 +20,9 @@ The plugin works with `cn-hangzhou`, `cn-beijing`, `cn-shanghai`, `cn-shenzhen`,
 
 ## Confirmations
 
-Reading runs directly. Creating, starting and releasing a server, `associate_eip` and `sync_ingress_profile` are held for the user's decision: the reply says `needs_confirmation` and carries a `callId` and a preview. Tell the user what the preview says, then wait. Check the result with `kite_get_ops_call` and that `callId`. Do not send the same call again while it is waiting, and never report it as done before the result says so.
+Reading runs directly. Creating, starting and releasing a server, `ensure_network`, `associate_eip` and `sync_ingress_profile` are held for the user's decision: the reply says `needs_confirmation` and carries a `callId` and a preview. Tell the user what the preview says, then wait. Check the result with `kite_get_ops_call` and that `callId`. Do not send the same call again while it is waiting, and never report it as done before the result says so.
 
-`stop_server` may run at once, without a confirmation. Ask the user before calling it.
+`stop_server` may run at once, without a confirmation. Ask the user before calling it. Its preview names the target server and notes that disks and retained resources keep being billed after the server stops.
 
 The user's settings for this connection can require more confirmations or turn actions off. Do not try another route around a refusal.
 
@@ -42,6 +42,8 @@ The user's settings for this connection can require more confirmations or turn a
 
 `create_server` prepares its own network; do not call `ensure_network` for it.
 
+`ensure_network` prepares a network for another server and opens SSH port 22 to the `sshCidrs` you pass. Its preview shows the region, optional zone, instance type, the normalized SSH sources, and warns that a VPC, vSwitch and security group may be created. If the approved sources change, it returns `ops_preview_stale`.
+
 - With the default `ingress: "ssh-relay"`, pass a non-empty `sshCidrs`: the IPv4 or IPv6 CIDR ranges allowed to reach SSH on port 22. A `/0` prefix, an IPv4-mapped IPv6 range, or a combination that together covers all IPv4 or IPv6 addresses is refused. Pass the same list to `quote_server` and `create_server`.
 - With `ingress: "cloudflare-https"`, the new server accepts HTTPS on port 443 from Cloudflare only, and `sshCidrs` is not required. If you pass it, SSH is also allowed from those ranges. Quote and create with the same list, or leave `sshCidrs` out of `create_server` to use the quoted list; a different list returns `ops_preview_stale`.
 - If you are not sure which source ranges to allow, ask the user first. Never make one up or pass `/0`, IPv4-mapped IPv6 ranges, or split ranges that cover the whole address space.
@@ -60,7 +62,7 @@ A release time makes Alibaba Cloud release the server by itself.
 
 ## Stop or release
 
-**Stopping keeps the server.** It can still cost money: disks and elastic IPs go on being billed, and unless the server is stopped in economical mode, so do compute resources. `stop_server` does not choose the mode, so do not say that a stopped server is free. See [Economical mode](https://www.alibabacloud.com/help/en/ecs/user-guide/economical-mode).
+**Stopping keeps the server.** It can still cost money: disks and elastic IPs go on being billed, and unless the server is stopped in economical mode, so do not say that a stopped server is free. `stop_server` does not choose the mode; its preview shows the target server and the disk charges that continue. See [Economical mode](https://www.alibabacloud.com/help/en/ecs/user-guide/economical-mode).
 
 **Releasing removes the server and cannot be undone.**
 

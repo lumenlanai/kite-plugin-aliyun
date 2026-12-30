@@ -184,6 +184,35 @@
       }
     },
     {
+      "name": "preview_ensure_network",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceType": {
+            "type": "string"
+          },
+          "zone": {
+            "type": "string"
+          },
+          "sshCidrs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "SSH source CIDRs (IPv4 or IPv6), required. Rejects /0, IPv4-mapped IPv6, and ranges that together cover the whole IPv4 or IPv6 space."
+          }
+        },
+        "required": [
+          "region",
+          "instanceType"
+        ],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "ensure_network",
       "inputSchema": {
         "type": "object",
@@ -330,6 +359,25 @@
         "additionalProperties": false
       },
       "reconcilable": true
+    },
+    {
+      "name": "preview_stop_server",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "region": {
+            "type": "string"
+          },
+          "instanceId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "region",
+          "instanceId"
+        ],
+        "additionalProperties": false
+      }
     },
     {
       "name": "stop_server",

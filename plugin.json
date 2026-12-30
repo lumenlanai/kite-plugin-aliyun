@@ -74,6 +74,15 @@
           },
           "role": "quote_server"
         },
+        "preview_ensure_network": {
+          "server": "aliyun",
+          "risk": "read",
+          "label": {
+            "zh": "预览网络准备与放行来源",
+            "en": "Preview network setup and SSH sources"
+          },
+          "internal": true
+        },
         "ensure_network": {
           "server": "aliyun",
           "risk": "write",
@@ -81,6 +90,8 @@
             "zh": "准备网络",
             "en": "Prepare network"
           },
+          "previewTool": "preview_ensure_network",
+          "confirmWrite": true,
           "reconcilable": true
         },
         "create_server": {
@@ -95,6 +106,15 @@
           "reconcilable": true,
           "creates": ["server", "disk", "ip", "security_group"],
           "role": "create_server"
+        },
+        "preview_stop_server": {
+          "server": "aliyun",
+          "risk": "read",
+          "label": {
+            "zh": "预览待停止的服务器",
+            "en": "Preview server stop"
+          },
+          "internal": true
         },
         "stop_server": {
           "resourceAction": {
@@ -113,6 +133,7 @@
             "zh": "停止服务器",
             "en": "Stop server"
           },
+          "previewTool": "preview_stop_server",
           "reconcilable": true
         },
         "preview_start_server": {
