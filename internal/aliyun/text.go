@@ -22,7 +22,7 @@ var messages = map[string]LocalText{
 	"ops.preview.release_server":      {ZH: "释放服务器", EN: "Release server"},
 	"ops.preview.start_server":        {ZH: "启动服务器", EN: "Start server"},
 	"ops.preview.stop_server":         {ZH: "停止服务器", EN: "Stop server"},
-	"ops.preview.stop_billing":        {ZH: "按阿里云停机计费规则：按量付费实例停机后，若未开启节省停机模式，或云盘、固定公网 IP 等资源仍保留，系统盘与数据盘等仍会持续计费；具体费用以阿里云页面为准。", EN: "Alibaba Cloud billing rules: after a pay-as-you-go server stops, its system disk, data disks and other retained resources such as a fixed public IP keep being billed unless economical stop mode is enabled. Check Alibaba Cloud for the actual charges."},
+	"ops.preview.stop_billing":        {ZH: "停机后云盘和固定公网 IP 等保留资源仍会持续计费；按量付费实例若未开启节省停机模式，计算资源也会继续计费。具体费用以阿里云页面为准。", EN: "Disks and retained resources such as fixed public IPs keep being billed after the server stops; for pay-as-you-go instances, compute resources also keep being billed unless economical stop mode is enabled. Check Alibaba Cloud for the actual charges."},
 	"ops.preview.ssh_sources":         {ZH: "允许 SSH 登录的来源：{sources}", EN: "SSH allowed from: {sources}"},
 	"ops.price.compute":               {ZH: "计算 {price}/时", EN: "Compute {price}/hr"},
 	"ops.price.disk":                  {ZH: "系统盘 {price}/时", EN: "System disk {price}/hr"},

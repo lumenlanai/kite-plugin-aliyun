@@ -314,10 +314,18 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	contains(t, stopPreview, `"zh":"停止服务器"`)
 	contains(t, stopPreview, `"en":"Stop server"`)
 	contains(t, stopPreview, `{"zh":"fixture · ecs.e-c1m2.large · us-west-1","en":"fixture · ecs.e-c1m2.large · us-west-1"}`)
-	for _, fragment := range []string{"按量付费实例", "节省停机模式", "云盘", "固定公网 IP", "系统盘与数据盘", "持续计费", "以阿里云页面为准"} {
+	for _, fragment := range []string{
+		"云盘和固定公网 IP 等保留资源仍会持续计费",
+		"按量付费实例若未开启节省停机模式，计算资源也会继续计费",
+		"以阿里云页面为准",
+	} {
 		contains(t, stopPreview, fragment)
 	}
-	for _, fragment := range []string{"pay-as-you-go", "economical stop mode", "system disk, data disks", "fixed public IP", "keep being billed", "Check Alibaba Cloud"} {
+	for _, fragment := range []string{
+		"Disks and retained resources such as fixed public IPs keep being billed after the server stops",
+		"for pay-as-you-go instances, compute resources also keep being billed unless economical stop mode is enabled",
+		"Check Alibaba Cloud for the actual charges",
+	} {
 		contains(t, stopPreview, fragment)
 	}
 	if strings.Contains(string(stopPreview), "StopInstance") || strings.Contains(string(stopPreview), "StoppedMode") {
