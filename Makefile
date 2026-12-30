@@ -30,9 +30,14 @@ package:
 				server="$$server.exe"; \
 				jq '.mcpServers[].command = "./bin/server.exe"' mcp.json > "$$bundle/mcp.json"; \
 			fi; \
-			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -o "$$server" .; \
+			CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -buildvcs=false -ldflags="-buildid=" -o "$$server" .; \
 		fi; \
+		find "$$bundle" -type d -exec chmod 0755 {} +; \
+		find "$$bundle" -type f -exec chmod 0644 {} +; \
+		find "$$bundle" -type f -path "$$bundle/bin/server*" -exec chmod 0755 {} +; \
+		find "$$bundle" -type f -exec env TZ=UTC touch -t 202001010000.00 {} +; \
+		find "$$bundle" -depth -type d -exec env TZ=UTC touch -t 202001010000.00 {} +; \
 		archive="$$staging/$$name-$$version-$$platform.zip"; \
-		(cd "$$bundle" && zip -q -r "$$archive" .); \
+		(cd "$$bundle" && find . -type f | sed 's|^\./||' | LC_ALL=C sort | TZ=UTC ZIPOPT= zip -q -X -@ "$$archive"); \
 		mv "$$archive" "$$output/"; \
 	done
