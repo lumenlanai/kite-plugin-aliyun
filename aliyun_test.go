@@ -285,6 +285,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	contains(t, ingressPreview, `"CIDR":"173.245.48.0/20"`)
 	ingress := requireResult(t, callTool(t, plugin, "sync_ingress_profile", target, "oc_ingress", ingressPreview, nil))
 	contains(t, ingress, `"securityGroupMatches":true`)
+	checked := requireResult(t, callTool(t, plugin, "check_ingress_profile",
+		`{"region":"us-west-1","instanceId":"i-fixture","realIpCidrs":["173.245.48.0/20","173.245.48.0/20"]}`, "oc_ingress", nil, nil))
+	contains(t, checked, `"nginxRealIP":"matches"`)
 
 	start := requireResult(t, callTool(t, plugin, "preview_start_server", target, "", nil, nil))
 	contains(t, start, "0.0240")
@@ -1323,7 +1326,13 @@ func TestAliyunSSHSources(t *testing.T) {
 
 	const network = `{"region":"cn-hangzhou","zone":"cn-hangzhou-h","instanceType":"ecs.fixture"`
 	requireCode(t, callTool(t, plugin, "ensure_network", network+"}", "oc_network", nil, nil), "mcp_input_invalid")
-	for _, invalid := range []string{`["0.0.0.0/0"]`, `["::/0"]`, `["203.0.113.1"]`} {
+	for _, invalid := range []string{
+		`["0.0.0.0/0"]`, `["::/0"]`, `["203.0.113.1"]`,
+		`["0.0.0.0/1","128.0.0.0/1"]`,
+		`["::/1","8000::/1"]`,
+		`["::ffff:0.0.0.0/97","::ffff:128.0.0.0/97"]`,
+		`["::ffff:203.0.113.10/128"]`,
+	} {
 		for tool, args := range map[string]string{
 			"quote_server":   with("", invalid),
 			"create_server":  with("", invalid),
@@ -1335,4 +1344,103 @@ func TestAliyunSSHSources(t *testing.T) {
 	if rules != nil {
 		t.Fatal("refused SSH sources reached Alibaba Cloud")
 	}
+
+	t.Run("website ssh sources", func(t *testing.T) {
+		var runs int
+		var rules []url.Values
+		var groupCreated bool
+		plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
+			response := func(status int, body string) (*http.Response, error) {
+				return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			}
+			if req.URL.Hostname() == "api.cloudflare.com" {
+				if req.Method != http.MethodGet || req.URL.Path != "/client/v4/ips" || req.Header.Get("Authorization") != "" {
+					return nil, fmt.Errorf("unexpected Cloudflare network source request")
+				}
+				return response(http.StatusOK, `{"success":true,"result":{"ipv4_cidrs":["173.245.48.0/20","103.21.244.0/22"],"ipv6_cidrs":["2400:cb00::/32"],"etag":"fixture"}}`)
+			}
+			if err := req.ParseForm(); err != nil {
+				return nil, err
+			}
+			form := req.PostForm
+			switch form.Get("Action") {
+			case "DescribePrice":
+				return response(http.StatusOK, `{"PriceInfo":{"Price":{"TradePrice":0.05,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":0.03},{"Resource":"systemDisk","TradePrice":0.02}]}}}}`)
+			case "DescribeVpcs":
+				return response(http.StatusOK, `{"TotalCount":1,"Vpcs":{"Vpc":[{"VpcId":"vpc-website","Status":"Available"}]}}`)
+			case "DescribeVSwitches":
+				if form.Get("VpcId") == "vpc-website" && form.Get("VSwitchId") == "" {
+					return response(http.StatusOK, `{"TotalCount":1,"VSwitches":{"VSwitch":[{"VSwitchId":"vsw-website","VpcId":"vpc-website","ZoneId":"us-west-1b","CidrBlock":"192.168.0.0/24","Status":"Available"}]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":0,"VSwitches":{"VSwitch":[]}}`)
+			case "DescribeSecurityGroups":
+				if groupCreated {
+					return response(http.StatusOK, `{"TotalCount":1,"SecurityGroups":{"SecurityGroup":[{"SecurityGroupId":"sg-website","SecurityGroupName":"kite-servers-cf-https","Tags":{"Tag":[{"TagKey":"kite-managed","TagValue":"1"},{"TagKey":"kite-profile","TagValue":"cloudflare-https"},{"TagKey":"kite-call","TagValue":"oc_website_ssh"}]}}]}}`)
+				}
+				return response(http.StatusOK, `{"TotalCount":0,"SecurityGroups":{"SecurityGroup":[]}}`)
+			case "CreateSecurityGroup":
+				groupCreated = true
+				return response(http.StatusOK, `{"SecurityGroupId":"sg-website"}`)
+			case "ModifySecurityGroupPolicy":
+				return response(http.StatusOK, `{}`)
+			case "AuthorizeSecurityGroup":
+				rules = append(rules, form)
+				return response(http.StatusOK, `{}`)
+			case "DescribeSecurityGroupAttribute":
+				return response(http.StatusOK, `{"InnerAccessPolicy":"Drop","Permissions":{"Permission":[
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"173.245.48.0/20"},
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","Ipv6SourceCidrIp":"2001:db8::/48"},
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"443/443","Policy":"Accept","SourceCidrIp":"103.21.244.0/22"},
+					{"Direction":"ingress","IpProtocol":"TCP","PortRange":"22/22","Policy":"Accept","SourceCidrIp":"203.0.113.0/24"}
+				]}}`)
+			case "RunInstances":
+				if form.Get("DryRun") == "true" {
+					return response(http.StatusBadRequest, `{"Code":"DryRunOperation"}`)
+				}
+				runs++
+				return response(http.StatusOK, `{"InstanceIdSets":{"InstanceIdSet":["i-fixture"]}}`)
+			}
+			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", form.Get("Action"))
+		})
+		const websiteBase = `{"region":"us-west-1","zone":"us-west-1b","image":"ubuntu-fixture","instanceType":"ecs.e-c1m2.large","diskGiB":40,"ingress":"cloudflare-https"`
+		const sources = `["203.0.113.9/24","2001:db8::1/48","203.0.113.0/24"]`
+		websiteArgs := func(sources string) string {
+			if sources == "" {
+				return websiteBase + "}"
+			}
+			return websiteBase + `,"sshCidrs":` + sources + "}"
+		}
+		preview := requireResult(t, callTool(t, plugin, "quote_server", websiteArgs(sources), "oc_website_ssh", nil, nil))
+		contains(t, preview, `"sshCidrs":["2001:db8::/48","203.0.113.0/24"]`)
+		contains(t, preview, `{"zh":"允许 SSH 登录的来源：2001:db8::/48, 203.0.113.0/24","en":"SSH allowed from: 2001:db8::/48, 203.0.113.0/24"}`)
+		requireCode(t, callTool(t, plugin, "create_server", websiteArgs(`["198.51.100.0/24"]`), "oc_website_ssh", preview, nil), "ops_preview_stale")
+		if runs != 0 || len(rules) != 0 {
+			t.Fatal("changed website SSH sources reached Alibaba Cloud")
+		}
+		requireResult(t, callTool(t, plugin, "create_server", websiteArgs(""), "oc_website_ssh", preview, nil))
+		if runs != 1 || len(rules) != 1 {
+			t.Fatalf("website create without sshCidrs runs=%d rules=%d", runs, len(rules))
+		}
+		requireResult(t, callTool(t, plugin, "create_server", websiteArgs(`["203.0.113.0/24","203.0.113.9/24","2001:db8::1/48"]`), "oc_website_ssh", preview, nil))
+		if runs != 2 || len(rules) != 1 {
+			t.Fatalf("website create with equivalent sshCidrs runs=%d rules=%d", runs, len(rules))
+		}
+		want := map[string]string{
+			"Permissions.1.PortRange": "22/22", "Permissions.1.Ipv6SourceCidrIp": "2001:db8::/48", "Permissions.1.SourceCidrIp": "",
+			"Permissions.2.PortRange": "22/22", "Permissions.2.SourceCidrIp": "203.0.113.0/24", "Permissions.2.Ipv6SourceCidrIp": "",
+			"Permissions.3.PortRange": "443/443", "Permissions.3.SourceCidrIp": "103.21.244.0/22",
+			"Permissions.4.PortRange": "443/443", "Permissions.4.SourceCidrIp": "173.245.48.0/20",
+			"Permissions.5.PortRange": "",
+		}
+		for field, value := range want {
+			if rules[0].Get(field) != value {
+				t.Fatalf("website %s = %q, want %q", field, rules[0].Get(field), value)
+			}
+		}
+		noSSH := requireResult(t, callTool(t, plugin, "quote_server", websiteArgs(""), "oc_website_no_ssh", nil, nil))
+		requireCode(t, callTool(t, plugin, "create_server", websiteArgs(sources), "oc_website_no_ssh", noSSH, nil), "ops_preview_stale")
+		if runs != 2 || len(rules) != 1 {
+			t.Fatal("website create with unexpected SSH sources reached Alibaba Cloud")
+		}
+	})
 }

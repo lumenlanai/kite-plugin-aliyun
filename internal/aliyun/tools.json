@@ -96,7 +96,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "SSH source CIDRs (IPv4 or IPv6). Rejects /0, IPv4-mapped IPv6, and ranges that together cover the whole IPv4 or IPv6 space. Pass the same list to create_server."
           },
           "spot": {
             "type": "object",
@@ -200,7 +201,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "SSH source CIDRs (IPv4 or IPv6), required. Rejects /0, IPv4-mapped IPv6, and ranges that together cover the whole IPv4 or IPv6 space."
           }
         },
         "required": [
@@ -235,7 +237,8 @@
             "type": "array",
             "items": {
               "type": "string"
-            }
+            },
+            "description": "SSH source CIDRs (IPv4 or IPv6). Must match the quoted ranges when given; omitting reuses them. Rejects /0, IPv4-mapped IPv6, and ranges that together cover the whole IPv4 or IPv6 space."
           },
           "name": {
             "type": "string"

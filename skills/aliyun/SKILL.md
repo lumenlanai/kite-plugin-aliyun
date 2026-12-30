@@ -42,9 +42,9 @@ The user's settings for this connection can require more confirmations or turn a
 
 `create_server` prepares its own network; do not call `ensure_network` for it.
 
-- With the default `ingress: "ssh-relay"`, pass a non-empty `sshCidrs`: the IPv4 or IPv6 CIDR ranges allowed to reach SSH on port 22. A range that opens to everyone (`/0`) is refused. Pass the same list to `quote_server` and `create_server`.
-- With `ingress: "cloudflare-https"`, the new server accepts HTTPS on port 443 from Cloudflare only, and `sshCidrs` is not required. If you pass it, SSH is also allowed from those ranges.
-- If you are not sure which source ranges to allow, ask the user first. Never make one up or pass `0.0.0.0/0`.
+- With the default `ingress: "ssh-relay"`, pass a non-empty `sshCidrs`: the IPv4 or IPv6 CIDR ranges allowed to reach SSH on port 22. A `/0` prefix, an IPv4-mapped IPv6 range, or a combination that together covers all IPv4 or IPv6 addresses is refused. Pass the same list to `quote_server` and `create_server`.
+- With `ingress: "cloudflare-https"`, the new server accepts HTTPS on port 443 from Cloudflare only, and `sshCidrs` is not required. If you pass it, SSH is also allowed from those ranges. Quote and create with the same list, or leave `sshCidrs` out of `create_server` to use the quoted list; a different list returns `ops_preview_stale`.
+- If you are not sure which source ranges to allow, ask the user first. Never make one up or pass `/0`, IPv4-mapped IPv6 ranges, or split ranges that cover the whole address space.
 
 `publicIp` can be `ephemeral` (default), `eip` or `none`. `spot` makes a preemptible server that Alibaba Cloud can reclaim; agree on that with the user first.
 
@@ -86,7 +86,7 @@ A release time makes Alibaba Cloud release the server by itself.
 | `ops_preview_stale` | Something changed. Preview again and ask again. |
 | `server_release_blocked` | Deletion protection or a subscription server. Do not work around it. |
 | `server_billing_unknown` | No reliable price. Do not create with a release time on a guess. |
-| `mcp_input_invalid` | Check the arguments against the tool's schema. With a release time, an image with data disks is refused. |
+| `mcp_input_invalid` | Check the arguments against the tool's schema. With a release time, an image with data disks is refused. Invalid, whole-space or IPv4-mapped `sshCidrs` are refused. |
 | `ops_outcome_unknown` | The action may or may not have happened. See below. |
 
 **After an unknown or partial result, never just retry**: a second create can give a second server. Read with `list_resources` first, in the right region (`callId` narrows servers to one create). A failed create that says `notCreated` left no server. Otherwise report every ID you find, including disks, IPs and security groups, and let the user decide what to release.

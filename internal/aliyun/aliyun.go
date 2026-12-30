@@ -1089,23 +1089,23 @@ func (a aliyun) create(ctx context.Context, cred *OpsCredential, in aliArgs, cal
 	}
 	// SSH sources the user approved win over the arguments of this call. A quote
 	// without them leaves the arguments, which the host may fill in at create time.
-	if spec.Ingress != aliWebsite {
-		frozen := aliyunSSHCIDRsFrom(ctx)
-		if quote != nil {
-			frozen = quote.Spec.SSHCIDRs
+	// The website profile compares them too, so a changed list is reported instead
+	// of silently ignored.
+	frozen := aliyunSSHCIDRsFrom(ctx)
+	if quote != nil {
+		frozen = quote.Spec.SSHCIDRs
+	}
+	if len(in.SSHCIDRs) > 0 {
+		cidrs, err := aliCIDRs(in.SSHCIDRs, false)
+		if err != nil {
+			return nil, err
 		}
-		if len(frozen) > 0 {
-			if len(in.SSHCIDRs) > 0 {
-				cidrs, err := aliCIDRs(in.SSHCIDRs, false)
-				if err != nil {
-					return nil, err
-				}
-				if !slices.Equal(cidrs, frozen) {
-					return nil, ErrAliyunPreviewStale
-				}
-			}
-			in.SSHCIDRs = frozen
+		if (spec.Ingress == aliWebsite || len(frozen) > 0) && !slices.Equal(cidrs, frozen) {
+			return nil, ErrAliyunPreviewStale
 		}
+	}
+	if spec.Ingress != aliWebsite && len(frozen) > 0 {
+		in.SSHCIDRs = frozen
 	}
 	a.state.autoRelease = in.AutoReleaseAt != nil
 	if spec.InstanceType == "" || spec.Image == "" || spec.DiskGiB <= 0 {
