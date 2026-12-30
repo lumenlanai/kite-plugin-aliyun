@@ -70,6 +70,11 @@ func TestContract(t *testing.T) {
 			t.Errorf("%s schema = %#v, want %#v", name, got[name], schema)
 		}
 	}
+	for _, pair := range [][2]string{{"preview_ensure_network", "ensure_network"}, {"preview_stop_server", "stop_server"}} {
+		if !reflect.DeepEqual(got[pair[0]], got[pair[1]]) {
+			t.Errorf("%s schema = %#v, want the same schema as %s", pair[0], got[pair[0]], pair[1])
+		}
+	}
 }
 
 func TestResourceActionManifest(t *testing.T) {
@@ -87,6 +92,31 @@ func TestResourceActionManifest(t *testing.T) {
 	}
 	if m.Protocol != "1.3" {
 		t.Fatalf("plugin protocol = %q, want 1.3", m.Protocol)
+	}
+	for name, tc := range map[string]struct {
+		risk                   string
+		confirmWrite, internal bool
+		previewTool            string
+	}{
+		"preview_ensure_network": {"read", false, true, ""},
+		"ensure_network":         {"write", true, false, "preview_ensure_network"},
+		"preview_stop_server":    {"read", false, true, ""},
+		"stop_server":            {"write", false, false, "preview_stop_server"},
+	} {
+		tool, ok := m.Tools[name]
+		if !ok {
+			t.Fatalf("manifest is missing tool %s", name)
+		}
+		if tool.Risk != tc.risk || tool.ConfirmWrite != tc.confirmWrite || tool.Internal != tc.internal || tool.PreviewTool != tc.previewTool {
+			t.Fatalf("tool %s = risk %q confirmWrite %v internal %v previewTool %q, want %+v",
+				name, tool.Risk, tool.ConfirmWrite, tool.Internal, tool.PreviewTool, tc)
+		}
+	}
+	if preview := m.Tools["preview_ensure_network"]; preview.Label.ZH == "" || preview.Label.EN == "" {
+		t.Fatalf("preview_ensure_network label = %+v", preview.Label)
+	}
+	if preview := m.Tools["preview_stop_server"]; preview.Label.ZH == "" || preview.Label.EN == "" {
+		t.Fatalf("preview_stop_server label = %+v", preview.Label)
 	}
 	want := map[string]*manifest.ResourceAction{
 		"start_server": {Action: "start", Kinds: []string{"server"}, Arguments: map[string]json.RawMessage{

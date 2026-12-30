@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"math/big"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -22,17 +23,89 @@ type aliWebsitePermission struct {
 	Ipv6DestCidrIp, SourceGroupId, DestGroupId, SourcePrefixListId, DestPrefixListId string
 }
 
+var aliIPv4MappedPrefix = netip.MustParsePrefix("::ffff:0.0.0.0/96")
+
+type aliIPRange struct {
+	lo, hi *big.Int
+}
+
 func aliCIDRs(values []string, ipv4Only bool) ([]string, error) {
 	result := make([]string, 0, len(values))
+	seen := make(map[string]bool, len(values))
+	var ipv4, ipv6 []aliIPRange
 	for _, cidr := range values {
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil || prefix.Bits() == 0 || ipv4Only && !prefix.Addr().Is4() {
 			return nil, ErrInput
 		}
-		result = append(result, prefix.Masked().String())
+		masked := prefix.Masked()
+		if prefix.Addr().Is4In6() || masked.Addr().Is6() && masked.Overlaps(aliIPv4MappedPrefix) {
+			return nil, ErrInput
+		}
+		text := masked.String()
+		if seen[text] {
+			continue
+		}
+		seen[text] = true
+		result = append(result, text)
+		r := aliPrefixRange(masked)
+		if masked.Addr().Is4() {
+			ipv4 = append(ipv4, r)
+		} else {
+			ipv6 = append(ipv6, r)
+		}
+	}
+	if aliCoversWholeSpace(ipv4, 32) || aliCoversWholeSpace(ipv6, 128) {
+		return nil, ErrInput
 	}
 	slices.Sort(result)
 	return slices.Compact(result), nil
+}
+
+func aliPrefixRange(prefix netip.Prefix) aliIPRange {
+	addr := prefix.Addr()
+	var raw []byte
+	totalBits := 128
+	if addr.Is4() {
+		bytes := addr.As4()
+		raw = bytes[:]
+		totalBits = 32
+	} else {
+		bytes := addr.As16()
+		raw = bytes[:]
+	}
+	lo := new(big.Int).SetBytes(raw)
+	size := new(big.Int).Lsh(big.NewInt(1), uint(totalBits-prefix.Bits()))
+	hi := new(big.Int).Add(lo, size)
+	hi.Sub(hi, big.NewInt(1))
+	return aliIPRange{lo: lo, hi: hi}
+}
+
+func aliCoversWholeSpace(ranges []aliIPRange, bits int) bool {
+	if len(ranges) == 0 {
+		return false
+	}
+	slices.SortFunc(ranges, func(a, b aliIPRange) int { return a.lo.Cmp(b.lo) })
+	maximum := new(big.Int).Lsh(big.NewInt(1), uint(bits))
+	maximum.Sub(maximum, big.NewInt(1))
+	one := big.NewInt(1)
+	mergedLo := new(big.Int).Set(ranges[0].lo)
+	mergedHi := new(big.Int).Set(ranges[0].hi)
+	for _, r := range ranges[1:] {
+		next := new(big.Int).Add(mergedHi, one)
+		if r.lo.Cmp(next) <= 0 {
+			if r.hi.Cmp(mergedHi) > 0 {
+				mergedHi.Set(r.hi)
+			}
+			continue
+		}
+		if mergedLo.Sign() == 0 && mergedHi.Cmp(maximum) == 0 {
+			return true
+		}
+		mergedLo.Set(r.lo)
+		mergedHi.Set(r.hi)
+	}
+	return mergedLo.Sign() == 0 && mergedHi.Cmp(maximum) == 0
 }
 
 func aliWebsiteRules(ssh, https []string) []aliWebsiteRule {
@@ -336,12 +409,27 @@ func (a aliyun) ingressProfile(ctx context.Context, cred *OpsCredential, in aliA
 		"securityGroupMatches": slices.Equal(https, live.IPv4), "nginxRealIP": realIPState}
 	fields := []any{ref[0], rules, live.SHA256}
 	if tool == "preview_sync_ingress_profile" {
+		server := instance.InstanceName
+		if server == "" {
+			server = in.InstanceID
+		}
+		add, remove := aliWebsiteHTTPSDiff(https, live.IPv4)
+		lines := []LocalText{opsLocalized("ops.ingress.target", map[string]any{"server": server, "region": in.Region})}
+		if len(add) > 0 {
+			lines = append(lines, opsLocalized("ops.ingress.add", map[string]any{"cidrs": strings.Join(add, ", ")}))
+		}
+		if len(remove) > 0 {
+			lines = append(lines, opsLocalized("ops.ingress.remove", map[string]any{"cidrs": strings.Join(remove, ", ")}))
+		}
+		if len(add) == 0 && len(remove) == 0 {
+			lines = append(lines, opsLocalized("ops.ingress.current", nil))
+		}
+		lines = append(lines, opsLocalized("ops.ingress.sync_detail", nil))
 		return json.Marshal(struct {
 			OpsPreview
 			HashFields []any `json:"hashFields"`
 		}{
-			OpsPreview: OpsPreview{Summary: opsLocalized("ops.ingress.sync", nil),
-				Lines: []LocalText{opsLocalized("ops.ingress.sync_detail", nil)}},
+			OpsPreview: OpsPreview{Summary: opsLocalized("ops.ingress.sync", nil), Lines: lines},
 			HashFields: fields,
 		})
 	}
@@ -357,17 +445,28 @@ func (a aliyun) ingressProfile(ctx context.Context, cred *OpsCredential, in aliA
 	return json.Marshal(result)
 }
 
-func (a aliyun) syncWebsiteHTTPS(ctx context.Context, cred *OpsCredential, region, group string, old, want []string) error {
-	var remove, add []aliWebsiteRule
+func aliWebsiteHTTPSDiff(old, want []string) (add, remove []string) {
 	for _, cidr := range old {
 		if !slices.Contains(want, cidr) {
-			remove = append(remove, aliWebsiteRule{"443/443", cidr})
+			remove = append(remove, cidr)
 		}
 	}
 	for _, cidr := range want {
 		if !slices.Contains(old, cidr) {
-			add = append(add, aliWebsiteRule{"443/443", cidr})
+			add = append(add, cidr)
 		}
+	}
+	return add, remove
+}
+
+func (a aliyun) syncWebsiteHTTPS(ctx context.Context, cred *OpsCredential, region, group string, old, want []string) error {
+	addCIDRs, removeCIDRs := aliWebsiteHTTPSDiff(old, want)
+	var remove, add []aliWebsiteRule
+	for _, cidr := range removeCIDRs {
+		remove = append(remove, aliWebsiteRule{"443/443", cidr})
+	}
+	for _, cidr := range addCIDRs {
+		add = append(add, aliWebsiteRule{"443/443", cidr})
 	}
 	if err := a.writeWebsiteRules(ctx, cred, region, group, "RevokeSecurityGroup", remove); err != nil {
 		return err
