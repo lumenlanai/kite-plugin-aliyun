@@ -24,6 +24,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	releaseActions := []string{}
 	var mutationStarted time.Time
 	var checkBindWait bool
+	name, status, billing := "web", "Stopped", "PayByBandwidth"
 	assertMutationBudget := func(req *http.Request) {
 		t.Helper()
 		deadline, ok := req.Context().Deadline()
@@ -161,6 +162,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			if args.Get("InstanceIds") == `["i-missing"]` {
 				return response(`{"TotalCount":0,"Instances":{"Instance":[]}}`)
 			}
+			if args.Get("InstanceIds") == `["i-start"]` {
+				return response(fmt.Sprintf(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-start","InstanceName":%q,"Status":%q,"InstanceType":"ecs.e-c1m2.large","ImageId":"ubuntu-fixture","ZoneId":"us-west-1b","InstanceChargeType":"PostPaid","InternetChargeType":%q,"SpotStrategy":"NoSpot","InternetMaxBandwidthOut":5}]}}`, name, status, billing))
+			}
 			if args.Get("InstanceIds") == `["i-noname"]` {
 				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-noname","InstanceType":"ecs.e-c1m2.large","Status":"Running"}]}}`)
 			}
@@ -258,8 +262,37 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	}
 	requireCode(t, quote(strings.Replace(args, "lumenlan", "kite-call", 1), "", nil), "mcp_input_invalid")
 
+	const startTarget = `{"region":"us-west-1","instanceId":"i-start"}`
+	startCard := func() (string, string) {
+		raw := requireResult(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil))
+		var card struct {
+			HashFields json.RawMessage `json:"hashFields"`
+		}
+		if err := json.Unmarshal(raw, &card); err != nil {
+			t.Fatal(err)
+		}
+		return string(raw), string(card.HashFields)
+	}
+	requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil), "server_billing_unknown")
+	billing = "PayByTraffic"
+	card, stoppedHash := startCard()
+	contains(t, json.RawMessage(card), `"lines":[{"zh":"web · i-start · us-west-1","en":"web · i-start · us-west-1"}`)
+	if _, again := startCard(); again != stoppedHash {
+		t.Fatalf("hashFields changed with the same state: %s, %s", stoppedHash, again)
+	}
+	status = "Starting"
+	if _, changedHash := startCard(); changedHash == stoppedHash {
+		t.Fatalf("hashFields did not follow the instance state: %s", changedHash)
+	}
+	name = ""
+	card, _ = startCard()
+	contains(t, json.RawMessage(card), `"lines":[{"zh":"i-start · us-west-1","en":"i-start · us-west-1"}`)
+
 	frozen := requireResult(t, quote(args, "oc_stale", nil))
 	contains(t, frozen, "0.0213")
+	if strings.Contains(string(frozen), "instanceId") || strings.Contains(string(frozen), "· us-west-1") {
+		t.Fatalf("create quote names an instance: %s", frozen)
+	}
 	price = "0.032"
 	requireCode(t, quote(args, "oc_stale", frozen), "ops_preview_stale")
 	requireCode(t, callTool(t, plugin, "create_server", args, "oc_missing_preview", json.RawMessage(`{}`), nil), "ops_preview_stale")

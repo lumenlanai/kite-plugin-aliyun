@@ -29,6 +29,9 @@ type aliArgs struct {
 	// AutoReleaseAt is kept raw so that a null or empty value is refused
 	// instead of being read as absent.
 	AutoReleaseAt json.RawMessage `json:"autoReleaseAt"`
+
+	// status is read by the start preview for its hash; callers cannot set it.
+	status string
 }
 
 const aliWebsite = "cloudflare-https"
@@ -599,6 +602,16 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 			return nil, err
 		}
 	}
+	lines, hashFields := aliQuoteLines(quote, start), []any{spec, quote.PriceCeiling}
+	if start {
+		// Name the server first, and expire the card if its state changes.
+		target := spec.InstanceID + " · " + spec.Region
+		if spec.Name != "" {
+			target = spec.Name + " · " + target
+		}
+		lines = append([]LocalText{{ZH: target, EN: target}}, lines...)
+		hashFields = append(hashFields, in.status)
+	}
 	view := struct {
 		OpsPreview
 		HashFields  []any          `json:"hashFields"`
@@ -607,10 +620,10 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	}{
 		OpsPreview: OpsPreview{
 			Summary: LocalText{ZH: text("zh", label, nil), EN: text("en", label, nil)},
-			Lines:   aliQuoteLines(quote, start),
+			Lines:   lines,
 			Quote:   cost,
 		},
-		HashFields: []any{spec, quote.PriceCeiling}, Spec: spec, ServerQuote: quote,
+		HashFields: hashFields, Spec: spec, ServerQuote: quote,
 	}
 	return json.Marshal(view)
 }
