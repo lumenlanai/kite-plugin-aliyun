@@ -614,9 +614,6 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 		return nil, err
 	}
 	// The start card shows compute only, so any other charge would be left out.
-	if start && prices.otherCharges {
-		return nil, errPriceUnknown
-	}
 	quote := OpsServerQuote{Spec: spec, Prices: prices}
 	if spec.Spot != nil {
 		quote.PriceCeiling = aliPriceCeiling(positivePrice(prices.ComputePerHour))
