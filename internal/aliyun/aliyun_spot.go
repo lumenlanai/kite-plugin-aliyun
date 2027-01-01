@@ -610,7 +610,6 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 			target = spec.Name + " · " + target
 		}
 		lines = append([]LocalText{{ZH: target, EN: target}}, lines...)
-		hashFields = append(hashFields, in.status)
 	}
 	view := struct {
 		OpsPreview
