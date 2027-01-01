@@ -24,6 +24,8 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	releaseActions := []string{}
 	var mutationStarted time.Time
 	var checkBindWait bool
+	name, status, billing := "web", "Stopped", "PayByBandwidth"
+	category, level, extra, related, priceLevel := "cloud_essd", "PL2", "", "", ""
 	assertMutationBudget := func(req *http.Request) {
 		t.Helper()
 		deadline, ok := req.Context().Deadline()
@@ -80,7 +82,8 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			if args.Get("SpotStrategy") == "" {
 				compute = "0.2362"
 			}
-			return response(fmt.Sprintf(`{"PriceInfo":{"Price":{"TradePrice":0.05278,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":%s},{"Resource":"systemDisk","TradePrice":0.02916}]}}}}`, compute))
+			priceLevel = strings.Join(args["SystemDisk.PerformanceLevel"], ",")
+			return response(fmt.Sprintf(`{"PriceInfo":{"Price":{"TradePrice":0.05278,"Currency":"CNY","DetailInfos":{"DetailInfo":[{"Resource":"instanceType","TradePrice":%s},{"Resource":"systemDisk","TradePrice":0.02916}%s]}}%s}}`, compute, extra, related))
 		case "GetPayAsYouGoPrice":
 			module, cost := args.Get("ModuleList.1.ModuleCode"), "0.5"
 			if module == "InstanceRent" {
@@ -161,6 +164,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			if args.Get("InstanceIds") == `["i-missing"]` {
 				return response(`{"TotalCount":0,"Instances":{"Instance":[]}}`)
 			}
+			if args.Get("InstanceIds") == `["i-start"]` {
+				return response(fmt.Sprintf(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-start","InstanceName":%q,"Status":%q,"InstanceType":"ecs.e-c1m2.large","ImageId":"ubuntu-fixture","ZoneId":"us-west-1b","InstanceChargeType":"PostPaid","InternetChargeType":%q,"SpotStrategy":"NoSpot","InternetMaxBandwidthOut":5}]}}`, name, status, billing))
+			}
 			if args.Get("InstanceIds") == `["i-noname"]` {
 				return response(`{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-noname","InstanceType":"ecs.e-c1m2.large","Status":"Running"}]}}`)
 			}
@@ -229,6 +235,9 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 			checkBindWait = true
 			return response(`{"RequestId":"fixture"}`)
 		case "DescribeDisks":
+			if args.Get("InstanceId") == "i-start" {
+				return response(fmt.Sprintf(`{"Disks":{"Disk":[{"DiskId":"d-start","Type":"system","Size":40,"Category":%q,"PerformanceLevel":%q,"DiskChargeType":"PostPaid"}]}}`, category, level))
+			}
 			return response(`{"Disks":{"Disk":[{"DiskId":"d-fixture","DiskName":"system","Type":"system","Size":40,"Category":"cloud_essd_entry","DiskChargeType":"PostPaid","DeleteWithInstance":true}]}}`)
 		case "DescribeSnapshots":
 			return response(`{"Snapshots":{"Snapshot":[]}}`)
@@ -258,8 +267,61 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 	}
 	requireCode(t, quote(strings.Replace(args, "lumenlan", "kite-call", 1), "", nil), "mcp_input_invalid")
 
+	const startTarget = `{"region":"us-west-1","instanceId":"i-start"}`
+	startCard := func() (string, string) {
+		raw := requireResult(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil))
+		var card struct {
+			HashFields json.RawMessage `json:"hashFields"`
+		}
+		if err := json.Unmarshal(raw, &card); err != nil {
+			t.Fatal(err)
+		}
+		return string(raw), string(card.HashFields)
+	}
+	requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil), "server_billing_unknown")
+	billing = "PayByTraffic"
+	card, stoppedHash := startCard()
+	contains(t, json.RawMessage(card), `"lines":[{"zh":"web · i-start · us-west-1","en":"web · i-start · us-west-1"}`)
+	if _, again := startCard(); again != stoppedHash {
+		t.Fatalf("hashFields changed with the same state: %s, %s", stoppedHash, again)
+	}
+	status = "Starting"
+	if _, changedHash := startCard(); changedHash == stoppedHash {
+		t.Fatalf("hashFields did not follow the instance state: %s", changedHash)
+	}
+	name = ""
+	card, _ = startCard()
+	contains(t, json.RawMessage(card), `"lines":[{"zh":"i-start · us-west-1","en":"i-start · us-west-1"}`)
+	if priceLevel != "PL2" {
+		t.Fatalf("start price asked for disk level %q, want PL2", priceLevel)
+	}
+	level = "PL3"
+	requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", json.RawMessage(card), nil), "ops_preview_stale")
+	level = ""
+	requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil), "server_billing_unknown")
+	category, level = "cloud_ssd", "PL0"
+	if startCard(); priceLevel != "" {
+		t.Fatalf("non-ESSD disk priced with level %q", priceLevel)
+	}
+	for _, amount := range []string{"0.5", `"n/a"`} {
+		extra = `,{"Resource":"image","TradePrice":` + amount + `}`
+		requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil), "server_billing_unknown")
+	}
+	extra = `,{"Resource":"image","TradePrice":0},{"Resource":"bandwidth","TradePrice":0.8}`
+	card, _ = startCard()
+	contains(t, json.RawMessage(card), `"开机后新增运行费 CNY 0.2362/时"`)
+	extra, related = "", `,"RelatedPrice":{"MarketplaceImagePrice":{"TradePrice":100}}`
+	requireCode(t, callTool(t, plugin, "preview_start_server", startTarget, "", nil, nil), "server_billing_unknown")
+	related = ""
+
 	frozen := requireResult(t, quote(args, "oc_stale", nil))
 	contains(t, frozen, "0.0213")
+	if priceLevel != "" {
+		t.Fatalf("create quote asked for disk level %q", priceLevel)
+	}
+	if strings.Contains(string(frozen), "instanceId") || strings.Contains(string(frozen), "· us-west-1") {
+		t.Fatalf("create quote names an instance: %s", frozen)
+	}
 	price = "0.032"
 	requireCode(t, quote(args, "oc_stale", frozen), "ops_preview_stale")
 	requireCode(t, callTool(t, plugin, "create_server", args, "oc_missing_preview", json.RawMessage(`{}`), nil), "ops_preview_stale")

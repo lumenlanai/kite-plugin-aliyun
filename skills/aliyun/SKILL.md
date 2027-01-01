@@ -29,7 +29,7 @@ The user's settings for this connection can require more confirmations or turn a
 ## Start a stopped server
 
 1. `list_resources` with the `region`, to get the server's ID and state.
-2. `preview_start_server` with `instanceId` and `region`, and tell the user the price.
+2. `preview_start_server` with `instanceId` and `region`, and tell the user the price. If it returns `server_billing_unknown`, follow that row under [When something fails](#when-something-fails).
 3. `start_server` with the same arguments, and wait for the confirmation.
 4. `list_resources` again and report the state you read.
 
@@ -87,7 +87,7 @@ A release time makes Alibaba Cloud release the server by itself.
 | `ops_permission_denied` | The RAM user lacks a permission; point to the connection guide. |
 | `ops_preview_stale` | Something changed. Preview again and ask again. |
 | `server_release_blocked` | Deletion protection or a subscription server. Do not work around it. |
-| `server_billing_unknown` | No reliable price. Do not create with a release time on a guess. |
+| `server_billing_unknown` | No reliable price. Do not create with a release time on a guess. When starting a server: tell the user it was not started, because Kite can't work out what it will cost once it's running; common reasons are fixed-bandwidth billing or extra charges such as a paid image. They can start it from the ECS instance list in the Alibaba Cloud console and check the cost there. Do not retry or try another route. |
 | `mcp_input_invalid` | Check the arguments against the tool's schema. With a release time, an image with data disks is refused. Invalid, whole-space or IPv4-mapped `sshCidrs` are refused. |
 | `ops_outcome_unknown` | The action may or may not have happened. See below. |
 

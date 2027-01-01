@@ -159,6 +159,8 @@ type OpsServerSpec struct {
 	BandwidthMbps int                  `json:"bandwidthMbps"`
 	SSHCIDRs      []string             `json:"sshCidrs,omitempty"`
 	Cloudflare    *OpsCloudflareRanges `json:"cloudflare,omitempty"`
+	// Set only when starting a server with an ESSD system disk.
+	SystemDiskPerformanceLevel string `json:"systemDiskPerformanceLevel,omitempty"`
 }
 
 type OpsServerPrices struct {
@@ -171,6 +173,7 @@ type OpsServerPrices struct {
 	EIPTrafficPerGB  json.Number `json:"eipTrafficPerGB,omitempty"`
 	InterruptionRate *float64    `json:"interruptionRate,omitempty"`
 	onDemandCompute  json.Number
+	otherCharges     bool // billed on top of compute and the system disk
 }
 
 type OpsServerQuote struct {

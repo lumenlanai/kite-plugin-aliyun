@@ -24,7 +24,7 @@ type aliyun struct {
 
 type aliInstance struct {
 	InstanceID, InstanceName, InstanceType, ImageID, RegionID, ZoneID, Status string
-	InstanceChargeType                                                        string
+	InstanceChargeType, InternetChargeType                                    string
 	SpotStrategy, SpotInterruptionBehavior                                    string
 	SpotPriceLimit                                                            json.Number
 	SpotDuration, InternetMaxBandwidthOut                                     *int
@@ -635,6 +635,7 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 
 type aliDisk struct {
 	DiskId, DiskName, Type, Category, DiskChargeType string
+	PerformanceLevel                                 string
 	Size                                             int
 	DeleteWithInstance, DeleteAutoSnapshot           bool
 }

@@ -209,6 +209,7 @@ func (a aliyun) previewStart(ctx context.Context, cred *OpsCredential, in aliArg
 		return nil, err
 	}
 	in.InstanceType, in.Image, in.Name, in.Zone = instance.InstanceType, instance.ImageID, instance.InstanceName, instance.ZoneID
+	in.status = instance.Status
 	if instance.SpotStrategy == "" || instance.InstanceChargeType != "PostPaid" || instance.InternetMaxBandwidthOut == nil {
 		return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
 	}
@@ -233,6 +234,13 @@ func (a aliyun) previewStart(ctx context.Context, cred *OpsCredential, in aliArg
 			return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
 		}
 		in.DiskGiB, in.SystemDiskCategory = disk.Size, disk.Category
+		// Only ESSD is priced by level, and the default level would be a guess.
+		if disk.Category == "cloud_essd" {
+			if disk.PerformanceLevel == "" {
+				return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
+			}
+			in.diskLevel = disk.PerformanceLevel
+		}
 	}
 	if in.DiskGiB == 0 {
 		return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
@@ -256,6 +264,10 @@ func (a aliyun) previewStart(ctx context.Context, cred *OpsCredential, in aliArg
 			return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
 		}
 		in.PublicIP, in.BandwidthMbps, in.EIPID = "eip", bandwidth, row.AllocationId
+	} else if in.BandwidthMbps > 0 && instance.InternetChargeType != "PayByTraffic" {
+		// Only traffic billing is priced, so fixed bandwidth would be underquoted.
+		// With an EIP attached, its own billing method was checked above.
+		return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
 	}
 	return a.enhancedQuote(ctx, cred, in, true)
 }
