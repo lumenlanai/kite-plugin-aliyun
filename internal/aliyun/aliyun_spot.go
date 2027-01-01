@@ -32,6 +32,8 @@ type aliArgs struct {
 
 	// status is read by the start preview for its hash; callers cannot set it.
 	status string
+	// diskLevel is the ESSD performance level read by the start preview.
+	diskLevel string
 }
 
 const aliWebsite = "cloudflare-https"
@@ -303,9 +305,39 @@ type aliECSPrice struct {
 	DetailInfos struct {
 		DetailInfo []struct {
 			Resource   string
-			TradePrice json.Number
+			TradePrice aliAmount
 		}
 	}
+	marketImage aliAmount
+}
+
+// aliAmount keeps a price as sent, so that one that is not a number can be told
+// from one that is missing.
+type aliAmount string
+
+func (a *aliAmount) UnmarshalJSON(raw []byte) error {
+	if string(raw) != "null" {
+		*a = aliAmount(strings.Trim(string(raw), `"`))
+	}
+	return nil
+}
+
+// charged reports an amount above zero, or one that cannot be read.
+func (a aliAmount) charged() bool {
+	price := positivePrice(json.Number(a))
+	return a != "" && (price == nil || price.Sign() > 0)
+}
+
+// otherCharges reports a cost besides compute and the system disk, such as a
+// paid image. Bandwidth is not one: prices are asked with PayByTraffic, so that
+// item is the traffic price rather than an hourly charge.
+func (p aliECSPrice) otherCharges() bool {
+	for _, detail := range p.DetailInfos.DetailInfo {
+		if !slices.Contains([]string{"instanceType", "systemDisk", "bandwidth"}, detail.Resource) && detail.TradePrice.charged() {
+			return true
+		}
+	}
+	return p.marketImage.charged()
 }
 
 func (a aliyun) ecsPrice(ctx context.Context, cred *OpsCredential, spec OpsServerSpec, spot bool) (aliECSPrice, error) {
@@ -315,11 +347,22 @@ func (a aliyun) ecsPrice(ctx context.Context, cred *OpsCredential, spec OpsServe
 	if spec.SystemDiskCategory != "" {
 		params.Set("SystemDisk.Category", spec.SystemDiskCategory)
 	}
+	if spec.SystemDiskPerformanceLevel != "" {
+		params.Set("SystemDisk.PerformanceLevel", spec.SystemDiskPerformanceLevel)
+	}
 	if spot {
 		setAliSpot(params, spec.Spot, false)
 	}
-	var quote struct{ PriceInfo struct{ Price aliECSPrice } }
+	var quote struct {
+		PriceInfo struct {
+			Price        aliECSPrice
+			RelatedPrice struct {
+				MarketplaceImagePrice struct{ TradePrice aliAmount }
+			}
+		}
+	}
 	err := a.rpc(ctx, cred, "ecs", spec.Region, "DescribePrice", params, &quote)
+	quote.PriceInfo.Price.marketImage = quote.PriceInfo.RelatedPrice.MarketplaceImagePrice.TradePrice
 	return quote.PriceInfo.Price, err
 }
 
@@ -377,12 +420,13 @@ func (a aliyun) detailedPrices(ctx context.Context, cred *OpsCredential, spec Op
 		return prices, "", err
 	}
 	prices.Currency, prices.OnDemandPerHour = actual.Currency, actual.TradePrice
+	prices.otherCharges = actual.otherCharges()
 	for _, detail := range actual.DetailInfos.DetailInfo {
 		switch detail.Resource {
 		case "instanceType":
-			prices.ComputePerHour = detail.TradePrice
+			prices.ComputePerHour = json.Number(detail.TradePrice)
 		case "systemDisk":
-			prices.DiskPerHour = detail.TradePrice
+			prices.DiskPerHour = json.Number(detail.TradePrice)
 		}
 	}
 	if prices.Currency == "" || positivePrice(actual.TradePrice) == nil ||
@@ -400,7 +444,7 @@ func (a aliyun) detailedPrices(ctx context.Context, cred *OpsCredential, spec Op
 		prices.OnDemandPerHour = regular.TradePrice
 		for _, detail := range regular.DetailInfos.DetailInfo {
 			if detail.Resource == "instanceType" {
-				prices.onDemandCompute = detail.TradePrice
+				prices.onDemandCompute = json.Number(detail.TradePrice)
 			}
 		}
 	}
@@ -483,7 +527,7 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	frozen := aliyunQuoteFrom(ctx)
 	spec := in.spec()
 	if start {
-		spec.InstanceID = in.InstanceID
+		spec.InstanceID, spec.SystemDiskPerformanceLevel = in.InstanceID, in.diskLevel
 	}
 	if frozen != nil && !start {
 		spec = frozen.Spec
@@ -568,6 +612,10 @@ func (a aliyun) enhancedQuote(ctx context.Context, cred *OpsCredential, in aliAr
 	prices, total, err := a.detailedPrices(ctx, cred, spec, rate)
 	if err != nil {
 		return nil, err
+	}
+	// The start card shows compute only, so any other charge would be left out.
+	if start && prices.otherCharges {
+		return nil, errPriceUnknown
 	}
 	quote := OpsServerQuote{Spec: spec, Prices: prices}
 	if spec.Spot != nil {

@@ -635,6 +635,7 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 
 type aliDisk struct {
 	DiskId, DiskName, Type, Category, DiskChargeType string
+	PerformanceLevel                                 string
 	Size                                             int
 	DeleteWithInstance, DeleteAutoSnapshot           bool
 }
