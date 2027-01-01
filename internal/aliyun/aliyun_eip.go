@@ -239,7 +239,6 @@ func (a aliyun) previewStart(ctx context.Context, cred *OpsCredential, in aliArg
 			if disk.PerformanceLevel == "" {
 				return nil, &UpstreamError{Status: http.StatusBadGateway, VendorCode: "server_billing_unknown"}
 			}
-			in.diskLevel = disk.PerformanceLevel
 		}
 	}
 	if in.DiskGiB == 0 {
