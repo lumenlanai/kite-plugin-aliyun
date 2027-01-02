@@ -52,10 +52,7 @@ var regionNames = map[string]LocalText{
 // it, else not at all.
 func opsRegion(id, vendorName string) OpsRegion {
 	region := OpsRegion{ID: id}
-	name, known := regionNames[id]
-	if !known {
-		name = LocalText{ZH: vendorName, EN: vendorName}
-	}
+	name := regionNames[id]
 	if name.ZH != "" {
 		region.Name = &name
 	}
