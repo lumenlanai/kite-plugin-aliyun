@@ -16,6 +16,8 @@ Tools appear with the `aliyun_` prefix, for example `aliyun_list_resources`. The
 - `list_dns_records` lists the Alibaba Cloud DNS records of a `domain`.
 - `check_ingress_profile` compares a website server's HTTPS source addresses with Cloudflare's published ranges.
 
+To act on a server (`start_server`, `associate_eip`, `check_ingress_profile`, `sync_ingress_profile` and their previews), pass the `region` from that server's row in `list_resources`: without it only a few regions are searched, and the server may be reported as not found.
+
 ## Confirmations
 
 Reading runs directly. Creating, starting and releasing a server, `ensure_network`, `associate_eip` and `sync_ingress_profile` are held for the user's decision: the reply says `needs_confirmation` and carries a `callId` and a preview. Tell the user what the preview says, then wait. Check the result with `kite_get_ops_call` and that `callId`. Do not send the same call again while it is waiting, and never report it as done before the result says so.
