@@ -11,7 +11,7 @@ Tools appear with the `aliyun_` prefix, for example `aliyun_list_resources`. The
 
 - `get_account` checks that the connection works and returns the account currency.
 - `get_billing` returns the balance, this month's and last month's bills, and a forecast.
-- `list_resources` lists one kind in one region: `server` (default), `disk`, `snapshot`, `ip`, `security_group` or `vpc`. **Always pass `region`**; without it you only see `cn-hangzhou`. When the reply has `next`, pass it back as `cursor`. An empty page in one region does not mean the account is empty.
+- `list_resources` lists one kind in one region: `server` (default), `disk`, `snapshot`, `ip`, `security_group` or `vpc`. **Always pass `region`**; without it you only see `cn-hangzhou`. When the reply has `next`, pass it back as `cursor`. An empty page in one region does not mean the account is empty: `kind: "region"` returns the regions you can list.
 - `list_network` lists the VPCs, subnets and security groups of a region.
 - `list_dns_records` lists the Alibaba Cloud DNS records of a `domain`.
 - `check_ingress_profile` compares a website server's HTTPS source addresses with Cloudflare's published ranges.

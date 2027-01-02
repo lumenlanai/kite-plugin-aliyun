@@ -1,6 +1,7 @@
 package aliyun
 
 import (
+	"cmp"
 	"context"
 	"crypto/hmac"
 	"crypto/sha1"
@@ -56,6 +57,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 			return nil, err
 		}
 	}
+	named := in.Region != "" // the caller chose the region
 	if in.Region == "" {
 		in.Region = "cn-hangzhou"
 	}
@@ -70,7 +72,12 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 	case "get_account", "get_billing":
 		return a.billing(ctx, cred, tool == "get_billing")
 	case "list_resources":
-		return a.resources(ctx, cred, in.cloudArgs)
+		if named {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, regionReadTimeout)
+			defer cancel()
+		}
+		return a.resources(ctx, cred, in.cloudArgs, named)
 	case "list_network":
 		return a.networkList(ctx, cred, in.Region)
 	case "quote_server":
@@ -565,7 +572,7 @@ func (a aliyun) instance(ctx context.Context, cred *OpsCredential, in cloudArgs)
 	return response.Instances.Instance[0], nil
 }
 
-func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudArgs) (json.RawMessage, error) {
+func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudArgs, named bool) (json.RawMessage, error) {
 	page, err := nextPage(input.Cursor)
 	if err != nil {
 		return nil, err
@@ -578,6 +585,9 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 		}
 		params.Set("Tag.1.Key", "kite-call")
 		params.Set("Tag.1.Value", input.CallID)
+	}
+	if input.Kind == "region" {
+		return a.regionList(ctx, cred, input.Region, view)
 	}
 	if input.Kind == "" || input.Kind == "server" {
 		var response aliInstances
@@ -629,6 +639,11 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 	}
 	if page*50 < view.Total {
 		view.Next = strconv.Itoa(page + 1)
+	}
+	if named {
+		count := view.Total
+		view.Kinds = []OpsKindCount{{Kind: cmp.Or(input.Kind, "server"), Status: "ok", Count: &count}}
+		view.Regions = []OpsRegion{opsRegion(input.Region, "")}
 	}
 	return json.Marshal(view)
 }

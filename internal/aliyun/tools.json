@@ -37,10 +37,20 @@
         "type": "object",
         "properties": {
           "region": {
-            "type": "string"
+            "type": "string",
+            "default": "cn-hangzhou"
           },
           "kind": {
-            "type": "string"
+            "type": "string",
+            "enum": [
+              "server",
+              "disk",
+              "snapshot",
+              "ip",
+              "security_group",
+              "vpc",
+              "region"
+            ]
           },
           "cursor": {
             "type": "string"
