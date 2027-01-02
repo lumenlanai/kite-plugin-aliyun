@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// regionReadTimeout ends a one-region read before the host's limit does, which
+// regionReadTimeout ends a one-region read or a region list before the host's limit does, which
 // would stop the plugin process.
 const regionReadTimeout = 12 * time.Second
 
@@ -73,12 +73,16 @@ func (a aliyun) regionList(ctx context.Context, cred *OpsCredential, region stri
 	if err := a.rpc(ctx, cred, "ecs", region, "DescribeRegions", nil, &response); err != nil {
 		return nil, err
 	}
-	// A reply without the list is not an account without regions.
-	if len(response.Regions.Region) == 0 {
-		return nil, errUncertainOutcome
-	}
 	for _, found := range response.Regions.Region {
+		// An ID no call would accept is left out.
+		if !validRegion(found.RegionId) {
+			continue
+		}
 		view.Regions = append(view.Regions, opsRegion(found.RegionId, found.LocalName))
+	}
+	// A reply without a usable list is not an account without regions.
+	if len(view.Regions) == 0 {
+		return nil, errUncertainOutcome
 	}
 	slices.SortStableFunc(view.Regions, func(x, y OpsRegion) int {
 		rank := func(r OpsRegion) int {

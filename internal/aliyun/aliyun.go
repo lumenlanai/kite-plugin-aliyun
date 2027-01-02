@@ -72,7 +72,7 @@ func (a aliyun) Call(ctx context.Context, cred *OpsCredential, tool string, args
 	case "get_account", "get_billing":
 		return a.billing(ctx, cred, tool == "get_billing")
 	case "list_resources":
-		if named {
+		if named || in.Kind == "region" {
 			var cancel context.CancelFunc
 			ctx, cancel = context.WithTimeout(ctx, regionReadTimeout)
 			defer cancel()

@@ -549,7 +549,7 @@ func TestAliyunCreateUsesApprovedQuote(t *testing.T) {
 
 func TestAliyunAccountAndDNS(t *testing.T) {
 	var regionReads int
-	var readTime time.Duration // what the last server list had left
+	var readTime time.Duration // what the last server or region list had left
 	plugin := newFixturePlugin(t, func(req *http.Request) (*http.Response, error) {
 		if err := req.ParseForm(); err != nil {
 			return nil, err
@@ -578,7 +578,9 @@ func TestAliyunAccountAndDNS(t *testing.T) {
 			body = `{"TotalCount":1,"Instances":{"Instance":[{"InstanceId":"i-fixture","InstanceName":"web","InstanceType":"ecs.e-c1m2.large","Status":"Running"}]}}`
 		case "DescribeRegions":
 			regionReads++
-			body = `{"Regions":{"Region":[{"RegionId":"cn-beijing","LocalName":"华北2（北京）"},{"RegionId":"xx-new-1","LocalName":"虚构地域"},{"RegionId":"cn-hangzhou","LocalName":"华东1（杭州）"},{"RegionId":"xx-new-2"}]}}`
+			deadline, _ := req.Context().Deadline()
+			readTime = time.Until(deadline)
+			body = `{"Regions":{"Region":[{"RegionId":"cn-beijing","LocalName":"华北2（北京）"},{"RegionId":"xx-new-1","LocalName":"虚构地域"},{"RegionId":"cn-hangzhou","LocalName":"华东1（杭州）"},{"RegionId":"xx-new-2"},{"LocalName":"虚构空编号"}]}}`
 		default:
 			return nil, fmt.Errorf("unexpected Alibaba Cloud action %q", req.PostForm.Get("Action"))
 		}
@@ -607,8 +609,8 @@ func TestAliyunAccountAndDNS(t *testing.T) {
 		t.Fatalf("list of one region = %s (%s left), want %s", got, readTime, want)
 	}
 	want = `{"status":"ok","total":0,"rows":[],"fetchedAt":"T","regions":[{"id":"cn-hangzhou","name":{"zh":"杭州","en":"Hangzhou"}},{"id":"cn-beijing","name":{"zh":"北京","en":"Beijing"}},{"id":"xx-new-1","name":{"zh":"虚构地域","en":"虚构地域"}},{"id":"xx-new-2"}]}`
-	if got := list(`{"kind":"region"}`); got != want || regionReads != 1 {
-		t.Fatalf("region list = %s after %d reads, want %s", got, regionReads, want)
+	if got := list(`{"kind":"region"}`); got != want || regionReads != 1 || readTime > 12*time.Second {
+		t.Fatalf("region list = %s after %d reads (%s left), want %s", got, regionReads, readTime, want)
 	}
 
 	for _, tc := range []struct {
