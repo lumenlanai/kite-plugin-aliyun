@@ -41,6 +41,11 @@ type OpsKindCount struct {
 	Count  *int   `json:"count,omitempty"`
 }
 
+type OpsRegion struct {
+	ID   string     `json:"id"`
+	Name *LocalText `json:"name,omitempty"`
+}
+
 type OpsResources struct {
 	Kinds     []OpsKindCount `json:"kinds,omitempty"`
 	Access    string         `json:"access,omitempty"`
@@ -52,6 +57,7 @@ type OpsResources struct {
 	Rows      []OpsResource  `json:"rows"`
 	Next      string         `json:"next,omitempty"`
 	FetchedAt string         `json:"fetchedAt"`
+	Regions   []OpsRegion    `json:"regions,omitempty"` // only when the call asked about regions
 }
 
 type OpsTerminal struct {
