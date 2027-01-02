@@ -643,8 +643,8 @@ func (a aliyun) resources(ctx context.Context, cred *OpsCredential, input cloudA
 	if named {
 		count := view.Total
 		view.Kinds = []OpsKindCount{{Kind: cmp.Or(input.Kind, "server"), Status: "ok", Count: &count}}
-		view.Regions = []OpsRegion{opsRegion(input.Region, "")}
 	}
+	view.Regions = []OpsRegion{opsRegion(input.Region, "")}
 	return json.Marshal(view)
 }
 
